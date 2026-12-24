@@ -1,0 +1,161 @@
+/// Sound before the model: the microphone's rate down to 16 kHz, and knowing when the voice has paused.
+namespace clot.audio
+
+pub const RATE: u64 = 16_000
+/// 20 ms at 16 kHz: one step of the pause detector.
+pub const FRAME: u64 = 320
+
+const PHASES: u64 = 256
+const LOBES: f64 = 10.0
+
+/// Windowed-sinc resampler that keeps its place between calls, so chunks join without clicks.
+pub struct Resampler {
+    priv step: f64
+    priv half: u64
+    priv table: Vec<f32>
+    priv hist: Vec<f32>
+    priv pos: f64
+}
+
+pub fn Resampler.new(from_rate: f64) -> Resampler {
+    let step = from_rate / RATE.to_f64()
+    let widen = if step > 1.0 { step } else { 1.0 }
+    let half = (LOBES * widen).to_u64() + 1
+    let taps = half * 2
+    let table: Vec<f32> = Vec.with_capacity((PHASES + 1) * taps)
+    // 0.92 leaves room for the filter's slope below 8 kHz.
+    let cut = 0.92 / widen
+    for p in 0..=PHASES {
+        let frac = p.to_f64() / PHASES.to_f64()
+        for k in 0..taps {
+            let x = k.to_f64() - (half - 1).to_f64() - frac
+            let a = x * cut * std.f64.PI
+            let sinc = if x == 0.0 { 1.0 } else { a.sin() / a }
+            let w = x / half.to_f64()
+            let hann = if w <= -1.0 || w >= 1.0 { 0.0 } else { 0.5 + 0.5 * (w * std.f64.PI).cos() }
+            table.push((sinc * hann * cut).to_f32())
+        }
+    }
+    Resampler { step, half, table, hist: Vec.filled(half - 1, 0.0f32), pos: 0.0 }
+}
+
+/// Appends what `raw` adds, at 16 kHz, to `out`. Holds back about half a millisecond for the next call.
+pub fn Resampler.push(mut r: Resampler, raw: [f32], mut out: Vec<f32>) {
+    for x in raw { r.hist.push(x) }
+    let taps = r.half * 2
+    loop {
+        let base = r.pos.to_u64()
+        if base + taps > r.hist.len() { break }
+        let phase = ((r.pos - base.to_f64()) * PHASES.to_f64()).to_u64()
+        let row = phase * taps
+        let sum: f32 = 0.0
+        for k in 0..taps { sum += r.hist[base + k] * r.table[row + k] }
+        out.push(sum)
+        r.pos += r.step
+    }
+    let drop = std.num.min(r.pos.to_u64(), r.hist.len())
+    r.hist = r.hist.slice(drop, r.hist.len())
+    r.pos -= drop.to_f64()
+}
+
+/// Frames of quiet (20 ms each) that count as a pause worth working in.
+const PAUSE: u64 = 5
+
+/// Follows the room's noise and says when talking stops. `fresh` is speech no transcript covers yet.
+@derive(Copy)
+pub struct Ear {
+    noise: f64 = 0.0
+    quiet: u64 = 0
+    heard: bool = false
+    fresh: bool = false
+}
+
+pub fn loudness(frame: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for x in frame { sum += x.to_f64() * x.to_f64() }
+    if frame.len() == 0 { 0.0 } else { (sum / frame.len().to_f64()).sqrt() }
+}
+
+/// Takes one frame's loudness. True once per pause, when there is speech to transcribe.
+pub fn Ear.hear(mut e: Ear, level: f64) -> bool {
+    if e.noise == 0.0 || level < e.noise { e.noise = if level > 0.00005 { level } else { 0.00005 } }
+    else { e.noise = e.noise * 1.004 }
+    // Low on purpose: taking noise for speech costs a few ms, taking speech for noise would lose a word.
+    let gate = std.num.clamp(e.noise * 2.5, 0.0012, 0.012)
+    if level > gate {
+        e.quiet = 0
+        e.heard = true
+        e.fresh = true
+        return false
+    }
+    e.quiet += 1
+    e.quiet == PAUSE && e.fresh
+}
+
+/// Everything heard so far is now covered by a transcript.
+pub fn Ear.covered(mut e: Ear) { e.fresh = false }
+
+test "48 kHz comes out as a third of the samples, same tone, same loudness" {
+    let r = Resampler.new(48_000.0)
+    let raw: Vec<f32> = []
+    for i in 0..48_000u64 { raw.push((0.5 * (i.to_f64() * 2.0 * std.f64.PI * 440.0 / 48_000.0).sin()).to_f32()) }
+    let out: Vec<f32> = []
+    // Uneven chunks, as a microphone hands them over.
+    let i: u64 = 0
+    while i < raw.len() {
+        let n = std.num.min(511, raw.len() - i)
+        r.push(raw.view_of()[i..i + n], mut out)
+        i += n
+    }
+    assert out.len() > 15_980 && out.len() <= 16_000
+    let worst: f64 = 0.0
+    for k in 200..15_800u64 {
+        let want = 0.5 * (k.to_f64() * 2.0 * std.f64.PI * 440.0 / 16_000.0).sin()
+        let off = out[k].to_f64() - want
+        let size = if off < 0.0 { -off } else { off }
+        if size > worst { worst = size }
+    }
+    assert worst < 0.01
+}
+
+test "44.1 kHz and 24 kHz keep time" {
+    for rate in [44_100u64, 24_000u64] {
+        let r = Resampler.new(rate.to_f64())
+        let out: Vec<f32> = []
+        r.push(Vec.filled(rate, 0.25f32), mut out)
+        assert out.len() > 15_950 && out.len() <= 16_001
+        let mid = out[8000].to_f64()
+        assert mid > 0.245 && mid < 0.255
+    }
+}
+
+test "tones above 8 kHz are removed, not folded back" {
+    let r = Resampler.new(48_000.0)
+    let raw: Vec<f32> = []
+    for i in 0..48_000u64 { raw.push((0.5 * (i.to_f64() * 2.0 * std.f64.PI * 11_000.0 / 48_000.0).sin()).to_f32()) }
+    let out: Vec<f32> = []
+    r.push(raw, mut out)
+    assert loudness(out.view_of()[400..15_000]) < 0.005
+}
+
+test "a pause is reported once, and only after speech" {
+    let e = Ear {}
+    for _ in 0..20u64 { assert !e.hear(0.0005) }
+    for _ in 0..10u64 { assert !e.hear(0.05) }
+    let hits: u64 = 0
+    for _ in 0..20u64 { if e.hear(0.0005) { hits += 1 } }
+    assert hits == 1 && e.heard && e.fresh
+    e.covered()
+    for _ in 0..20u64 { assert !e.hear(0.0005) }
+    assert !e.fresh
+}
+
+test "quiet speech after a transcript counts as fresh" {
+    let e = Ear {}
+    for _ in 0..10u64 { let _ = e.hear(0.0004) }
+    for _ in 0..10u64 { let _ = e.hear(0.05) }
+    for _ in 0..6u64 { let _ = e.hear(0.0004) }
+    e.covered()
+    let _ = e.hear(0.003)
+    assert e.fresh
+}

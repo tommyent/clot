@@ -1,0 +1,20 @@
+/// Clot: push-to-talk dictation for the Mac.
+/// `mac.m` and `local.c` are compiled in. `build.sh` puts Apple's speech bridge and transcribe.cpp in `vendor/lib`.
+Package {
+    name: "clot"
+    version: "0.1.0"
+    entry: "clot.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["clot_*"]
+        macos: Link {
+            c_sources: ["mac.m", "local.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            libs: ["clotspeech", "transcribe"]
+            lib_dirs: ["vendor/lib"]
+            frameworks: ["AppKit", "AVFoundation", "CoreAudio", "Security", "Carbon", "ApplicationServices"]
+            ld_flags: ["-Wl,-rpath,@loader_path/lib"]
+        }
+    }
+}

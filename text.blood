@@ -1,0 +1,159 @@
+/// What happens to the words after the model: replacements, then optional cleanup. Pure functions.
+namespace clot.text
+
+/// One line of replacements.txt: `from => to`.
+pub struct Rule { from: str, to: str }
+
+pub fn parse_rules(file: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for line in file.lines() {
+        if line.starts_with("#") { continue }
+        let at = line.find("=>") ?? line.len()
+        if at == line.len() { continue }
+        let from = std.text.ascii_lower_str(line[0..at].trim())
+        if from.is_empty() { continue }
+        out.push(Rule { from, to: line[at + 2..line.len()].trim() })
+    }
+    // Longest first, so "claude code" wins over "claude".
+    out.sort_by({ (a: Rule, b: Rule) -> Ordering => b.from.len().cmp(a.from.len()) })
+    out
+}
+
+/// One term per line; `#` starts a comment.
+pub fn parse_terms(file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in file.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") { out.push(t) }
+    }
+    out
+}
+
+/// Letters, digits and every non-ASCII byte count as part of a word.
+priv fn wordy(b: u8) -> bool { std.text.is_ascii_alnum(b) || b >= 128 }
+
+/// Does `from` (already lower case) match `s` at `at`, ignoring ASCII case, as whole words?
+priv fn matches_at(s: str, at: u64, from: str) -> bool {
+    let end = at + from.len()
+    if end > s.len() { return false }
+    for i in 0..from.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != from.byte(i) { return false }
+    }
+    if at > 0 && wordy(s.byte(at - 1)) && wordy(from.byte(0)) { return false }
+    !(end < s.len() && wordy(s.byte(end)) && wordy(from.byte(from.len() - 1)))
+}
+
+pub fn replace_all(s: str, rules: Vec<Rule>) -> str {
+    if rules.is_empty() { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 32)
+    let i: u64 = 0
+    while i < s.len() {
+        for r in rules {
+            if matches_at(s, i, r.from) {
+                out.push_str(r.to)
+                i += r.from.len()
+                break
+            }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// A word without the punctuation around it, lower case.
+priv fn bare(w: str) -> str {
+    let a: u64 = 0
+    let b = w.len()
+    while a < b && !wordy(w.byte(a)) { a += 1 }
+    while b > a && !wordy(w.byte(b - 1)) { b -= 1 }
+    std.text.ascii_lower_str(w[a..b].clone())
+}
+
+priv fn is_filler(w: str) -> bool {
+    w == "um" || w == "uh" || w == "umm" || w == "uhh" || w == "uhm" || w == "erm" || w == "hmm"
+}
+
+/// Doubled on purpose often enough to leave alone: "that that", "had had", "very very", "no no".
+priv fn is_stutter(w: str) -> bool {
+    w == "the" || w == "a" || w == "i" || w == "to" || w == "and" || w == "of" || w == "in" || w == "it" || w == "we" || w == "my" || w == "with" || w == "for"
+}
+
+pub fn ends_sentence(w: str) -> bool { w.ends_with(".") || w.ends_with("?") || w.ends_with("!") }
+
+priv fn capital(w: str) -> str {
+    if w.is_empty() || w.byte(0) >= 128 { return w.clone() }
+    let head = std.text.ascii_upper_str(w[0..1].clone())
+    head.push(w[1..w.len()])
+    head
+}
+
+/// Light cleanup: drops um and uh, drops stuttered little words, keeps sentence capitals right.
+/// Never rewords. Returns the text untouched when there is nothing to do.
+pub fn tidy(s: str) -> str {
+    let kept: Vec<str> = []
+    let changed = false
+    let raise = false
+    for w in s.split_whitespace() {
+        let b = bare(w)
+        if is_filler(b) {
+            changed = true
+            let opened = kept.is_empty() || ends_sentence(kept[kept.len() - 1])
+            if opened { raise = true } else if ends_sentence(w) {
+                // "it works, um." keeps its full stop.
+                let last = kept.pop() ?? ""
+                let end = last.len()
+                while end > 0 && !wordy(last.byte(end - 1)) { end -= 1 }
+                let fixed = last[0..end].clone()
+                fixed.push(w[w.len() - 1..w.len()])
+                kept.push(fixed)
+            }
+            continue
+        }
+        if !kept.is_empty() && is_stutter(b) && kept[kept.len() - 1].len() == b.len() && bare(kept[kept.len() - 1]) == b {
+            changed = true
+            if w.len() > b.len() {
+                let _ = kept.pop() ?? ""
+                kept.push(w.clone())
+            }
+            continue
+        }
+        kept.push(if raise { capital(w) } else { w.clone() })
+        raise = false
+    }
+    if changed { std.text.join(kept, " ") } else { s.trim() }
+}
+
+test "replacements match whole words, ignore case, longest first" {
+    let r = parse_rules("# names\ncobalt => Cobalt\ncobalt code => Cobalt Code\nqrx => QRX\nbad line\n => Nori\n")
+    assert r.len() == 3
+    assert replace_all("open cobalt code, then Cobalt. qrxprod qrx", r) == "open Cobalt Code, then Cobalt. qrxprod QRX"
+    assert replace_all("caf\u{e9} qrx", r) == "caf\u{e9} QRX"
+}
+
+test "a replacement may be empty, symbols or a new line of text" {
+    let r = parse_rules("full stop =>\nat sign => @\n")
+    assert replace_all("me at sign home full stop", r) == "me @ home "
+}
+
+test "terms skip blanks and comments" {
+    let t = parse_terms("# people\nTaro\n\n  Nori  \n")
+    assert t.len() == 2 && t[1] == "Nori"
+}
+
+test "tidy drops fillers and keeps the sentence right" {
+    assert tidy("Um, so this works.") == "So this works."
+    assert tidy("So, uh, this works, um.") == "So, this works."
+    assert tidy("It works. Uh, mostly.") == "It works. Mostly."
+}
+
+test "tidy drops stutters but not real doubles" {
+    assert tidy("Put it in the the box.") == "Put it in the box."
+    assert tidy("I know that that is fine, very very fine.") == "I know that that is fine, very very fine."
+}
+
+test "tidy leaves clean text alone" {
+    assert tidy("Move the meeting to 3:30") == "Move the meeting to 3:30"
+    assert tidy("") == ""
+}

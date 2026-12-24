@@ -1,0 +1,228 @@
+/// One press of the key: sound in, words out. Transcribes at every pause while the key is still
+/// down, so that at release the words are usually waiting already.
+namespace clot
+
+pub extern service Apple {
+    fn ready() -> i32 = "clot_apple_ready"
+    fn install() = "clot_apple_install"
+    fn begin(vocab: [u8]) = "clot_apple_begin"
+    fn feed(pcm: [f32]) = "clot_apple_feed"
+    fn finish() = "clot_apple_finish"
+    fn done() -> bool = "clot_apple_done"
+    fn result(ms: f64, mut out: [u8]) -> i64 = "clot_apple_result"
+}
+
+pub extern service Local {
+    fn open(path: std.ffi.CStr) -> i32 = "clot_local_open"
+    fn run(pcm: [f32], vocab: [u8], mut out: [u8]) -> i64 = "clot_local_run"
+}
+
+pub extern service Net {
+    fn post(url: [u8], kind: [u8], body: [u8], mut out: [u8]) -> i64 = "clot_post"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Model { Apple, Parakeet, Remote }
+
+pub struct Remote { url: str, model: str }
+
+/// Late words must not wait on early ones, so a longer pause closes a part: past `SENTENCE` where the model
+/// ended a sentence, past `PART` anywhere. Apple's model takes longer to finish the longer a take gets.
+const SENTENCE: u64 = 6 * clot.audio.RATE
+const PART: u64 = 20 * clot.audio.RATE
+const PART_PAUSE: u64 = 15
+const REPLY: u64 = 65_536
+
+pub struct Take {
+    model: Model
+    vocab: str
+    remote: Remote
+    ear: clot.audio.Ear = clot.audio.Ear {}
+    /// Sound of the current part, at 16 kHz.
+    pcm: Vec<f32> = []
+    /// How much of `pcm` the ear has listened to, and Apple has been fed.
+    listened: u64 = 0
+    fed: u64 = 0
+    /// The local model's words for this part so far.
+    early: Option<str> = .None
+    /// Finished parts.
+    parts: Vec<str> = []
+    /// How many times the model ran, for the bench.
+    runs: u64 = 0
+}
+
+pub fn Take.start(model: Model, move vocab: str, move remote: Remote) -> Take needs { Apple } {
+    if model == .Apple { Apple.begin(vocab) }
+    Take { model, vocab, remote }
+}
+
+priv fn reply(n: i64, buf: Vec<u8>) -> Option<str> {
+    if n < 0 { return .None }
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+    .Some(s.trim().clone())
+}
+
+/// Runs the model on the whole part. For Apple it only says "that was all"; `collect` picks the words up.
+/// The next take opens at once and hears the part again during the pause, so the sentence keeps its shape if talk goes on.
+priv fn Take.work(mut t: Take) needs { Apple, Local, Net } {
+    t.runs += 1
+    match t.model {
+        .Apple => {
+            Apple.finish()
+            Apple.begin(t.vocab)
+            t.fed = 0
+        }
+        .Parakeet => {
+            let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
+            let n = Local.run(t.pcm, t.vocab, mut buf)
+            t.early = reply(n, buf)
+        }
+        .Remote => t.early = ask(t.remote, t.vocab, t.pcm)
+    }
+    t.ear.covered()
+}
+
+/// The words for the current part. Waits for Apple if it is not done yet.
+priv fn Take.collect(mut t: Take, ms: f64) -> Option<str> needs { Apple } {
+    if t.model != .Apple { return std.mem.take(mut t.early) }
+    let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
+    let n = Apple.result(ms, mut buf)
+    reply(n, buf)
+}
+
+priv fn Take.feed_apple(mut t: Take) needs { Apple } {
+    if t.model != .Apple { return }
+    // The words someone may be waiting for go first; hearing the part again can wait until they are done.
+    if t.fed == 0 && !t.ear.fresh && t.ear.heard && !Apple.done() { return }
+    if t.fed < t.pcm.len() { Apple.feed(t.pcm.view_of()[t.fed..t.pcm.len()]) }
+    t.fed = t.pcm.len()
+}
+
+/// Takes new sound and works during pauses. Call it every 20 ms or so while the key is down.
+pub fn Take.hear(mut t: Take, sound: [f32]) needs { Apple, Local, Net } {
+    for x in sound { t.pcm.push(x) }
+    let pause = false
+    while t.listened + clot.audio.FRAME <= t.pcm.len() {
+        let level = clot.audio.loudness(t.pcm.view_of()[t.listened..t.listened + clot.audio.FRAME])
+        let now = t.ear.hear(level)
+        pause = now || (pause && t.ear.quiet > 0)
+        t.listened += clot.audio.FRAME
+    }
+    t.feed_apple()
+    // A remote model is paid by the minute, so it only runs at release.
+    if pause && t.model != .Remote { t.work() }
+    if t.pcm.len() > SENTENCE && t.ear.heard && !t.ear.fresh && t.ear.quiet >= PART_PAUSE { t.maybe_close() }
+}
+
+priv fn Take.maybe_close(mut t: Take) needs { Apple } {
+    if t.model == .Remote || (t.model == .Apple && !Apple.done()) { return }
+    let .Some(words) = t.collect(0.0) else { return }
+    if t.pcm.len() < PART && !clot.text.ends_sentence(words) {
+        t.early = .Some(words)
+        return
+    }
+    if !words.is_empty() { t.parts.push(move words) }
+    t.pcm.clear()
+    t.listened = 0
+    t.fed = 0
+    t.early = .None
+    t.ear.heard = false
+    // The open take may have heard the part that just closed.
+    if t.model == .Apple { Apple.begin(t.vocab) }
+}
+
+/// Is there speech that no transcript covers yet?
+pub fn Take.unfinished(t: Take) -> bool { t.ear.fresh }
+
+/// The key came up. `.None` means the model failed; an empty string means nobody spoke.
+pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
+    // The last few milliseconds, too short for a whole frame.
+    if t.pcm.len() > t.listened + 80 {
+        let _ = t.ear.hear(clot.audio.loudness(t.pcm.view_of()[t.listened..t.pcm.len()]))
+        t.listened = t.pcm.len()
+        t.feed_apple()
+    }
+    if t.ear.heard {
+        if t.ear.fresh || (t.model == .Remote && t.early is .None) { t.work() }
+        let words = t.collect(4000.0)
+        if words is .None {
+            // The sound is still here: once more with Apple's model before giving up on anyone's words.
+            t.model = .Apple
+            Apple.begin(t.vocab)
+            t.fed = 0
+            t.ear.fresh = true
+            t.feed_apple()
+            t.work()
+            words = t.collect(8000.0)
+        }
+        let .Some(w) = words else { return .None }
+        if !w.is_empty() { t.parts.push(w) }
+    }
+    .Some(std.text.join(t.parts, " "))
+}
+
+/// 16-bit WAV, which every transcription service takes.
+pub fn wav(pcm: [f32]) -> std.bytes.Bytes {
+    let size = (pcm.len() * 2).to_u32()
+    let b = std.bytes.Bytes.with_capacity(44 + pcm.len() * 2)
+    b.push_str("RIFF")
+    b.push_u32_le(36 + size)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(clot.audio.RATE.to_u32())
+    b.push_u32_le(clot.audio.RATE.to_u32() * 2)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(size)
+    for x in pcm {
+        let v = std.num.clamp(x, -1.0f32, 1.0f32) * 32_767.0f32
+        let i = v.to_i64()
+        b.push_u16_le((if i < 0 { i + 65_536 } else { i }).to_u16())
+    }
+    b
+}
+
+const EDGE: str = "clot-7f3a91c2e5"
+
+priv fn part(mut b: std.bytes.Bytes, name: str, value: str) {
+    b.push_str("--$EDGE\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+}
+
+/// The request most speech services share: OpenAI's /audio/transcriptions.
+pub fn form(model: str, vocab: str, pcm: [f32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(pcm.len() * 2 + 1024)
+    part(mut b, "model", model)
+    part(mut b, "response_format", "json")
+    if !vocab.is_empty() { part(mut b, "prompt", vocab.replace("\n", ", ")) }
+    b.push_str("--$EDGE\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    let sound = wav(pcm)
+    b.push_bytes(sound.view_of())
+    b.push_str("\r\n--$EDGE--\r\n")
+    b
+}
+
+priv fn ask(r: Remote, vocab: str, pcm: [f32]) -> Option<str> needs { Net } {
+    let body = form(r.model, vocab, pcm)
+    let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
+    let n = Net.post(r.url, "multipart/form-data; boundary=$EDGE", body.view_of(), mut buf)
+    if n < 0 { return .None }
+    let c = std.json.Cursor.new(buf.view_of()[0..n.to_u64()])
+    let text = c.opt_str("text") ?? Option.None
+    text.map({ move t => t.trim().clone() })
+}
+
+test "a wav header says what follows it" {
+    let b = wav([0.0f32, 1.0f32, -1.0f32])
+    let v = b.view_of()
+    assert v.len() == 50
+    assert v[40] == 6 && v[46] == 0xff && v[47] == 0x7f && v[48] == 0x01 && v[49] == 0x80
+}
+
+test "the form carries the model, the vocabulary and the sound" {
+    let b = form("whisper-1", "Taro\nNori", [0.0f32])
+    let s = std.text.from_utf8_slice(b.view_of()[0..300]) ?? ""
+    assert s.contains("name=\"model\"\r\n\r\nwhisper-1\r\n") && s.contains("Taro, Nori")
+}

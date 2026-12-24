@@ -1,0 +1,387 @@
+// The Mac underneath Clot: menu bar, push-to-talk key, microphone, paste, downloads, one HTTP call.
+// No decisions live here. main.blood calls these functions and runs the loop.
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <CoreAudio/CoreAudio.h>
+#import <Security/Security.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
+
+enum { EV_NONE, EV_DOWN, EV_UP, EV_CANCEL, EV_MENU, EV_FETCHED };
+enum { OURS = 0x636c6f74 };  // marks the keystrokes Clot sends itself
+
+static double now_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
+static NSString *str(const uint8_t *p, size_t n) { return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @""; }
+static int64_t give(NSString *s, uint8_t *out, size_t cap) {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    if (d.length > cap) return -1;
+    memcpy(out, d.bytes, d.length);
+    return (int64_t)d.length;
+}
+
+// MARK: events
+
+static NSLock *lock;
+static NSMutableArray<NSNumber *> *queue;
+static int choice;
+static _Atomic double up_at;
+
+static void post(int kind) {
+    [lock lock]; [queue addObject:@(kind)]; [lock unlock];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                    windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+}
+
+// MARK: push-to-talk key
+
+static _Atomic int ptt_key = kVK_RightCommand;
+static bool held;
+static CFMachPortRef tap;
+
+static uint64_t bit_for(int key) {
+    switch (key) {
+        case kVK_RightCommand: return 0x10;   // NX_DEVICERCMDKEYMASK
+        case kVK_RightOption: return 0x40;    // NX_DEVICERALTKEYMASK
+        case kVK_RightControl: return 0x2000; // NX_DEVICERCTLKEYMASK
+        default: return kCGEventFlagMaskSecondaryFn;
+    }
+}
+
+static CGEventRef on_key(CGEventTapProxy p, CGEventType type, CGEventRef e, void *u) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        CGEventTapEnable(tap, true);
+        if (held) { held = false; post(EV_CANCEL); }  // the release may have been missed
+        return e;
+    }
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == OURS) return e;
+    int key = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
+    if (type == kCGEventFlagsChanged && key == ptt_key) {
+        bool down = CGEventGetFlags(e) & bit_for(key);
+        if (down && !held) { held = true; post(EV_DOWN); }
+        else if (!down && held) { held = false; up_at = now_ms(); post(EV_UP); }
+    } else if (held && (type == kCGEventKeyDown || type == kCGEventFlagsChanged)) {
+        held = false;  // the key is being used for a shortcut, not for talking
+        post(EV_CANCEL);
+    }
+    return e;
+}
+
+static void tap_thread(void) {
+    pthread_setname_np("clot.key");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    while (!AXIsProcessTrusted()) sleep(1);  // starts working the moment access is granted, no relaunch
+    CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventKeyDown);
+    while (!(tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_key, NULL))) sleep(1);
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+    CFRunLoopRun();
+}
+
+void clot_set_key(int32_t key) { ptt_key = key; }
+double clot_ms_since_up(void) { return now_ms() - up_at; }
+
+// MARK: microphone. The audio thread only copies into a ring; Blood resamples.
+
+#define RING (1u << 22)  // about 87 s at 48 kHz, read every 20 ms
+static float *ring;
+static _Atomic uint64_t wrote;
+static uint64_t took;
+static AudioDeviceID mic = kAudioObjectUnknown;
+static AudioDeviceIOProcID proc;
+static double mic_rate, mic_lag;
+static bool mic_on;
+
+static OSStatus on_audio(AudioObjectID d, const AudioTimeStamp *t, const AudioBufferList *in, const AudioTimeStamp *it,
+                         AudioBufferList *o, const AudioTimeStamp *ot, void *u) {
+    if (!in || !in->mNumberBuffers || !in->mBuffers[0].mData) return noErr;
+    const AudioBuffer *b = &in->mBuffers[0];
+    uint32_t ch = b->mNumberChannels ? b->mNumberChannels : 1, n = b->mDataByteSize / (4 * ch);
+    const float *x = b->mData;
+    uint64_t w = atomic_load_explicit(&wrote, memory_order_relaxed);
+    for (uint32_t i = 0; i < n; i++) ring[(w + i) & (RING - 1)] = x[i * ch];
+    atomic_store_explicit(&wrote, w + n, memory_order_release);
+    return noErr;
+}
+
+static AudioDeviceID default_mic(void) {
+    AudioDeviceID d = kAudioObjectUnknown; UInt32 n = sizeof d;
+    AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &n, &d);
+    return d;
+}
+
+/// Opens the current default microphone. Returns its sample rate, 0 when there is none.
+double clot_mic_start(void) {
+    AudioDeviceID d = default_mic();
+    if (d == kAudioObjectUnknown) return 0;
+    if (d != mic) {
+        if (proc) AudioDeviceDestroyIOProcID(mic, proc);
+        proc = NULL; mic = d;
+        if (AudioDeviceCreateIOProcID(d, on_audio, NULL, &proc)) { proc = NULL; mic = kAudioObjectUnknown; return 0; }
+        AudioObjectPropertyAddress f = {kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+        UInt32 frames = 256;  // about 5 ms: how stale the last sound can be at release
+        AudioObjectSetPropertyData(d, &f, 0, NULL, sizeof frames, &frames);
+    }
+    AudioStreamBasicDescription s; UInt32 n = sizeof s;
+    AudioObjectPropertyAddress a = {kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(d, &a, 0, NULL, &n, &s) || !(s.mFormatFlags & kAudioFormatFlagIsFloat) || s.mBitsPerChannel != 32) return 0;
+    mic_rate = s.mSampleRate;
+    UInt32 late = 0;
+    AudioObjectPropertySelector parts[] = {kAudioDevicePropertyLatency, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyBufferFrameSize};
+    for (int i = 0; i < 3; i++) {
+        UInt32 v = 0; n = sizeof v; a.mSelector = parts[i];
+        if (!AudioObjectGetPropertyData(d, &a, 0, NULL, &n, &v)) late += v;
+    }
+    mic_lag = MIN(late / mic_rate * 1000, 250);
+    took = atomic_load(&wrote);
+    if (AudioDeviceStart(d, proc)) return 0;
+    mic_on = true;
+    return mic_rate;
+}
+
+/// How long after a sound its samples arrive, by the device's own account, in ms.
+double clot_mic_lag(void) { return mic_lag; }
+
+uint64_t clot_mic_read(float *out, size_t cap) {
+    uint64_t w = atomic_load_explicit(&wrote, memory_order_acquire), n = w - took;
+    if (n > cap) n = cap;
+    for (uint64_t i = 0; i < n; i++) out[i] = ring[(took + i) & (RING - 1)];
+    took += n;
+    return n;
+}
+
+void clot_mic_stop(void) {
+    if (mic_on) AudioDeviceStop(mic, proc);
+    mic_on = false;
+}
+
+// MARK: paste
+
+static NSArray<NSPasteboardItem *> *saved;
+static NSInteger saved_at = -1, pasted_at = -1;
+
+/// Copies the clipboard aside. Runs at key down, so a large clipboard costs nothing at release.
+void clot_paste_prepare(void) {
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    // Our own words from a moment ago may still be there: `saved` then holds what was there before them.
+    if (pb.changeCount == saved_at || pb.changeCount == pasted_at) return;
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSPasteboardItem *it in pb.pasteboardItems) {
+        NSPasteboardItem *copy = [NSPasteboardItem new];
+        for (NSPasteboardType t in it.types) { NSData *d = [it dataForType:t]; if (d) [copy setData:d forType:t]; }
+        [all addObject:copy];
+    }
+    saved = all; saved_at = pb.changeCount;
+}
+
+void clot_paste(const uint8_t *p, size_t n) {
+    clot_paste_prepare();  // again only if the clipboard changed while talking
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    NSPasteboardItem *it = [NSPasteboardItem new];
+    [it setString:str(p, n) forType:NSPasteboardTypeString];
+    [it setData:NSData.data forType:@"org.nspasteboard.TransientType"];  // clipboard managers skip it
+    [pb clearContents];
+    [pb writeObjects:@[it]];
+    NSInteger mine = pasted_at = pb.changeCount;
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(src, kVK_ANSI_V, down);
+        CGEventSetFlags(e, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(e, kCGEventSourceUserData, OURS);
+        CGEventPost(kCGSessionEventTap, e);
+        CFRelease(e);
+    }
+    CFRelease(src);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (pb.changeCount != mine) return;  // something else was copied since: leave it
+        [pb clearContents];
+        if (saved.count) [pb writeObjects:saved];
+        saved = nil; saved_at = pasted_at = -1;
+    });
+}
+
+// MARK: menu
+
+@interface ClotApp : NSObject <NSApplicationDelegate>
+@end
+static NSStatusItem *item;
+static NSMenu *menu;
+static ClotApp *app;
+
+@implementation ClotApp
+- (void)pick:(NSMenuItem *)m { choice = (int)m.tag; post(EV_MENU); }
+@end
+
+void clot_open(void) {
+    lock = [NSLock new]; queue = [NSMutableArray array];
+    ring = mmap(NULL, RING * sizeof(float), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    [NSApplication sharedApplication];
+    app = [ClotApp new];
+    NSApp.delegate = app;
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    item.menu = menu;
+    [NSApp finishLaunching];
+    static id<NSObject> awake __attribute__((unused));
+    awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                                                         reason:@"Push to talk"];
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {}];
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt: @YES});
+    [NSThread detachNewThreadWithBlock:^{ tap_thread(); }];
+}
+
+/// 0 ready, 1 no Accessibility access, 2 no microphone access.
+int32_t clot_access(void) {
+    if (!AXIsProcessTrusted()) return 1;
+    return [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized ? 0 : 2;
+}
+
+/// Runs the app until something happens or `ms` pass (negative: no limit).
+int32_t clot_next(double ms) {
+    NSDate *until = ms < 0 ? NSDate.distantFuture : [NSDate dateWithTimeIntervalSinceNow:ms / 1000];
+    for (;;) @autoreleasepool {
+        [lock lock];
+        int kind = queue.count ? queue.firstObject.intValue : EV_NONE;
+        if (queue.count) [queue removeObjectAtIndex:0];
+        [lock unlock];
+        if (kind) return kind;
+        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (!e) return EV_NONE;
+        if (e.type != NSEventTypeApplicationDefined) [NSApp sendEvent:e];
+    }
+}
+
+int32_t clot_choice(void) { return choice; }
+
+/// 0 idle, 1 listening, 2 needs attention.
+void clot_icon(int32_t state) {
+    NSString *name = state == 1 ? @"drop.fill" : state == 2 ? @"drop.triangle" : @"drop";
+    NSImage *im = [NSImage imageWithSystemSymbolName:name accessibilityDescription:@"Clot"];
+    if (state == 1) im = [im imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[NSColor.systemRedColor]]];
+    else im.template = YES;
+    item.button.image = im;
+}
+
+void clot_menu_clear(void) { [menu removeAllItems]; }
+
+/// tag 0: a heading. tag -1: a separator.
+void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
+    if (tag == -1) { [menu addItem:NSMenuItem.separatorItem]; return; }
+    NSString *t = str(p, n);
+    if (tag == 0) { [menu addItem:[NSMenuItem sectionHeaderWithTitle:t]]; return; }
+    NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:t action:@selector(pick:) keyEquivalent:@""];
+    m.target = app; m.tag = tag; m.state = on;
+    [menu addItem:m];
+}
+
+void clot_open_path(const uint8_t *p, size_t n) {
+    [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:str(p, n)]]
+                     withApplicationAtURL:[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.TextEdit"]
+                            configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+}
+
+/// Opens the pane of System Settings that grants what is missing.
+void clot_settings(int32_t tag) {
+    NSString *pane = tag == 90 ? @"Privacy_Accessibility" : @"Privacy_Microphone";
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:pane]]];
+}
+
+// MARK: API key, kept in the Keychain
+
+static NSDictionary *key_query(void) {
+    return @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+             (__bridge id)kSecAttrService: @"com.tommyent.clot", (__bridge id)kSecAttrAccount: @"remote"};
+}
+
+static NSString *api_key(void) {
+    NSMutableDictionary *q = [key_query() mutableCopy];
+    q[(__bridge id)kSecReturnData] = @YES;
+    CFTypeRef d = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &d)) return @"";
+    return [[NSString alloc] initWithData:CFBridgingRelease(d) encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+void clot_ask_key(void) {
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"API key for the remote model";
+    a.informativeText = @"Kept in your Keychain. Leave it empty to remove the key.";
+    [a addButtonWithTitle:@"Save"]; [a addButtonWithTitle:@"Cancel"];
+    NSSecureTextField *f = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
+    a.accessoryView = f; a.window.initialFirstResponder = f;
+    [NSApp activate];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    SecItemDelete((__bridge CFDictionaryRef)key_query());
+    if (!f.stringValue.length) return;
+    NSMutableDictionary *q = [key_query() mutableCopy];
+    q[(__bridge id)kSecValueData] = [f.stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+}
+
+// MARK: network
+
+/// POSTs `body` and waits. Returns the reply's length, -1 for no answer or too long a reply, or minus the HTTP status.
+// ponytail: blocks the main thread for up to 10 s; move to a poll like the Apple engine if remote becomes the daily driver.
+int64_t clot_post(const uint8_t *url, size_t url_n, const uint8_t *type, size_t type_n, const uint8_t *body, size_t body_n, uint8_t *out, size_t cap) {
+    NSURL *u = [NSURL URLWithString:str(url, url_n)];
+    bool local = [@[@"localhost", @"127.0.0.1", @"::1"] containsObject:u.host ?: @""];
+    if (!u || !([u.scheme isEqual:@"https"] || (local && [u.scheme isEqual:@"http"]))) return -1;  // never send speech or a key in the clear
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:u cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10];
+    r.HTTPMethod = @"POST";
+    r.HTTPBody = [NSData dataWithBytes:body length:body_n];
+    [r setValue:str(type, type_n) forHTTPHeaderField:@"Content-Type"];
+    NSString *key = api_key();
+    if (key.length) [r setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+    __block int64_t got = -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [[NSURLSession.sharedSession dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        if (d && code == 200 && d.length <= cap) { memcpy(out, d.bytes, d.length); got = (int64_t)d.length; }
+        else if (code >= 300) got = -code;
+        dispatch_semaphore_signal(done);
+    }] resume];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);  // the request itself times out
+    return got;
+}
+
+static _Atomic int fetch_state;  // -1 failed, 0 idle, 1..100 percent, 101 done
+static NSURLSessionDownloadTask *fetch;
+
+/// Downloads a model, checks its SHA-256, then moves it into place.
+void clot_fetch(const uint8_t *url, size_t url_n, const uint8_t *path, size_t path_n, const uint8_t *sha, size_t sha_n) {
+    if (fetch_state > 0 && fetch_state < 101) return;
+    fetch_state = 1;
+    NSString *dest = str(path, path_n), *want = str(sha, sha_n);
+    fetch = [NSURLSession.sharedSession downloadTaskWithURL:[NSURL URLWithString:str(url, url_n)] completionHandler:^(NSURL *tmp, NSURLResponse *r, NSError *e) {
+        int state = -1;
+        NSData *d = tmp ? [NSData dataWithContentsOfURL:tmp options:NSDataReadingMappedIfSafe error:nil] : nil;
+        if (d) {
+            unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX c; CC_SHA256_Init(&c);
+            for (NSUInteger i = 0; i < d.length; i += 1 << 24) CC_SHA256_Update(&c, (const char *)d.bytes + i, (CC_LONG)MIN(d.length - i, 1u << 24));
+            CC_SHA256_Final(h, &c);
+            NSMutableString *hex = [NSMutableString string];
+            for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", h[i]];
+            NSURL *to = [NSURL fileURLWithPath:dest];
+            if ([hex isEqual:want] && [NSFileManager.defaultManager moveItemAtURL:tmp toURL:to error:nil]) state = 101;  // only fetched when missing
+        }
+        fetch_state = state;
+        post(EV_FETCHED);
+    }];
+    [fetch resume];
+}
+
+int32_t clot_fetch_state(void) {
+    int s = fetch_state;
+    if (s > 0 && s < 101 && fetch.countOfBytesExpectedToReceive > 0) return MAX(1, (int)(99 * fetch.countOfBytesReceived / fetch.countOfBytesExpectedToReceive));
+    return s;
+}
+
+int64_t clot_home(uint8_t *out, size_t cap) {
+    NSURL *u = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
+    return give([u.path stringByAppendingPathComponent:@"Clot"], out, cap);
+}
