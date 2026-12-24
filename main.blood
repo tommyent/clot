@@ -19,7 +19,7 @@ extern service Mac {
     fn paste(text: [u8]) = "clot_paste"
     fn open_path(path: [u8]) = "clot_open_path"
     fn settings(tag: i32) = "clot_settings"
-    fn ask_key() = "clot_ask_key"
+    fn ask_key(url: [u8]) = "clot_ask_key"
     fn fetch(url: [u8], path: [u8], sha: [u8]) = "clot_fetch"
     fn fetch_state() -> i32 = "clot_fetch_state"
     fn home(mut out: [u8]) -> i64 = "clot_home"
@@ -85,7 +85,8 @@ fn key_code(name: str) -> i32 {
 
 /// What the finished words go through on their way out.
 fn polish(words: str, rules: Vec<clot.text.Rule>, cleanup: str) -> str {
-    let tidy = if cleanup == "off" { words.clone() } else { clot.text.tidy(words) }
+    let safe = clot.text.plain(words)
+    let tidy = if cleanup == "off" { safe } else { clot.text.tidy(safe) }
     clot.text.replace_all(tidy, rules)
 }
 
@@ -211,7 +212,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Stdio } fails { std
             if pick == 31 { Mac.open_path(terms_path) }
             if pick == 32 { Mac.open_path(rules_path) }
             if pick == 33 { Mac.open_path(settings_path) }
-            if pick == 34 { Mac.ask_key() }
+            if pick == 34 { Mac.ask_key(s.remote_url) }
             if pick == 90 || pick == 91 { Mac.settings(pick) }
             if pick < 30 {
                 save(settings_path, s.json())
@@ -365,4 +366,5 @@ test "replacements have the last word" {
     let r = clot.text.parse_rules("nori => Nori\n")
     assert polish("um, clot works", r, "light") == "Clot works"
     assert polish("um, clot works", r, "off") == "um, Clot works"
+    assert polish("ls\nclot\u{1b}", r, "off") == "ls Clot "
 }

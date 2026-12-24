@@ -62,6 +62,22 @@ pub fn replace_all(s: str, rules: Vec<Rule>) -> str {
     out.to_str() ?? s.clone()
 }
 
+/// Line breaks and control characters become spaces: in a terminal, a pasted line break would run a command.
+pub fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let next = if i + 1 < s.len() { s.byte(i + 1) } else { 0u8 }
+        let third = if i + 2 < s.len() { s.byte(i + 2) } else { 0u8 }
+        // As UTF-8: U+0080 to U+009F, then U+2028 and U+2029.
+        let wide: u64 = if b == 0xc2 && next < 0xa0 { 2 } else if b == 0xe2 && next == 0x80 && (third == 0xa8 || third == 0xa9) { 3 } else { 1 }
+        out.push_byte(if wide > 1 || b < 32 || b == 127 { 32u8 } else { b })
+        i += wide
+    }
+    out.to_str() ?? ""
+}
+
 /// A word without the punctuation around it, lower case.
 priv fn bare(w: str) -> str {
     let a: u64 = 0
@@ -135,6 +151,11 @@ test "replacements match whole words, ignore case, longest first" {
 test "a replacement may be empty, symbols or a new line of text" {
     let r = parse_rules("full stop =>\nat sign => @\n")
     assert replace_all("me at sign home full stop", r) == "me @ home "
+}
+
+test "plain text has no line breaks or control characters, and keeps its accents" {
+    assert plain("rm\r\nls\u{2028}a\u{85}b\u{7f}\tc") == "rm  ls a b  c"
+    assert plain("caf\u{e9} \u{2014} \u{a0}x") == "caf\u{e9} \u{2014} \u{a0}x"
 }
 
 test "terms skip blanks and comments" {

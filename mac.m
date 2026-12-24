@@ -171,6 +171,8 @@ void clot_paste_prepare(void) {
     if (pb.changeCount == saved_at || pb.changeCount == pasted_at) return;
     NSMutableArray *all = [NSMutableArray array];
     for (NSPasteboardItem *it in pb.pasteboardItems) {
+        // A copied password is not put back: its app would no longer know to clear it.
+        if ([it.types containsObject:@"org.nspasteboard.ConcealedType"] || [it.types containsObject:@"org.nspasteboard.TransientType"]) continue;
         NSPasteboardItem *copy = [NSPasteboardItem new];
         for (NSPasteboardType t in it.types) { NSData *d = [it dataForType:t]; if (d) [copy setData:d forType:t]; }
         [all addObject:copy];
@@ -184,7 +186,7 @@ void clot_paste(const uint8_t *p, size_t n) {
     NSPasteboardItem *it = [NSPasteboardItem new];
     [it setString:str(p, n) forType:NSPasteboardTypeString];
     [it setData:NSData.data forType:@"org.nspasteboard.TransientType"];  // clipboard managers skip it
-    [pb clearContents];
+    [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];  // dictation stays off Universal Clipboard
     [pb writeObjects:@[it]];
     NSInteger mine = pasted_at = pb.changeCount;
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -206,7 +208,7 @@ void clot_paste(const uint8_t *p, size_t n) {
 
 // MARK: menu
 
-@interface ClotApp : NSObject <NSApplicationDelegate>
+@interface ClotApp : NSObject <NSApplicationDelegate, NSURLSessionTaskDelegate>
 @end
 static NSStatusItem *item;
 static NSMenu *menu;
@@ -214,6 +216,9 @@ static ClotApp *app;
 
 @implementation ClotApp
 - (void)pick:(NSMenuItem *)m { choice = (int)m.tag; post(EV_MENU); }
+/// Speech goes only to the address in the settings, never on to where that one points.
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t willPerformHTTPRedirection:(NSHTTPURLResponse *)r
+        newRequest:(NSURLRequest *)q completionHandler:(void (^)(NSURLRequest *))go { go(nil); }
 @end
 
 void clot_open(void) {
@@ -292,33 +297,38 @@ void clot_settings(int32_t tag) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:pane]]];
 }
 
-// MARK: API key, kept in the Keychain
+// MARK: API key, kept in the Keychain under the server it was entered for, and sent to no other
 
-static NSDictionary *key_query(void) {
-    return @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-             (__bridge id)kSecAttrService: @"com.tommyent.clot", (__bridge id)kSecAttrAccount: @"remote"};
+static NSString *origin(NSURL *u) {
+    return [NSString stringWithFormat:@"%@://%@:%@", u.scheme.lowercaseString, u.host.lowercaseString, u.port ?: @"default"];
 }
 
-static NSString *api_key(void) {
-    NSMutableDictionary *q = [key_query() mutableCopy];
+static NSDictionary *key_query(NSURL *u) {
+    return @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+             (__bridge id)kSecAttrService: @"com.tommyent.clot", (__bridge id)kSecAttrAccount: origin(u)};
+}
+
+static NSString *api_key(NSURL *u) {
+    NSMutableDictionary *q = [key_query(u) mutableCopy];
     q[(__bridge id)kSecReturnData] = @YES;
     CFTypeRef d = NULL;
     if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &d)) return @"";
     return [[NSString alloc] initWithData:CFBridgingRelease(d) encoding:NSUTF8StringEncoding] ?: @"";
 }
 
-void clot_ask_key(void) {
+void clot_ask_key(const uint8_t *url, size_t url_n) {
+    NSURL *u = [NSURL URLWithString:str(url, url_n)];
     NSAlert *a = [NSAlert new];
-    a.messageText = @"API key for the remote model";
+    a.messageText = [NSString stringWithFormat:@"API key for %@", u.host ?: @"the remote model"];
     a.informativeText = @"Kept in your Keychain. Leave it empty to remove the key.";
     [a addButtonWithTitle:@"Save"]; [a addButtonWithTitle:@"Cancel"];
     NSSecureTextField *f = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
     a.accessoryView = f; a.window.initialFirstResponder = f;
     [NSApp activate];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
-    SecItemDelete((__bridge CFDictionaryRef)key_query());
+    SecItemDelete((__bridge CFDictionaryRef)key_query(u));
     if (!f.stringValue.length) return;
-    NSMutableDictionary *q = [key_query() mutableCopy];
+    NSMutableDictionary *q = [key_query(u) mutableCopy];
     q[(__bridge id)kSecValueData] = [f.stringValue dataUsingEncoding:NSUTF8StringEncoding];
     SecItemAdd((__bridge CFDictionaryRef)q, NULL);
 }
@@ -335,16 +345,18 @@ int64_t clot_post(const uint8_t *url, size_t url_n, const uint8_t *type, size_t 
     r.HTTPMethod = @"POST";
     r.HTTPBody = [NSData dataWithBytes:body length:body_n];
     [r setValue:str(type, type_n) forHTTPHeaderField:@"Content-Type"];
-    NSString *key = api_key();
+    NSString *key = api_key(u);
     if (key.length) [r setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
     __block int64_t got = -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [[NSURLSession.sharedSession dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
         NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
         if (d && code == 200 && d.length <= cap) { memcpy(out, d.bytes, d.length); got = (int64_t)d.length; }
         else if (code >= 300) got = -code;
         dispatch_semaphore_signal(done);
-    }] resume];
+    }];
+    task.delegate = [ClotApp new];
+    [task resume];
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);  // the request itself times out
     return got;
 }

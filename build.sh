@@ -7,6 +7,7 @@ PATH="$HOME/.blood/bin:$PATH"
 
 TC=0.6.0
 TC_SHA=fd0449374270bf29e38669dbb503d9ab646b0ee6f04a6fff208f2e76c41bde2a
+TC_H_SHA=0805c6208f32446bb9fea011861062c6557ca035c9d939146dd42b0c0a5b7312
 native=vendor/transcribe-native-macos-arm64-metal
 if [[ ! -f vendor/lib/libtranscribe.dylib || ! -f vendor/include/transcribe.h ]]; then
   mkdir -p vendor/lib vendor/include
@@ -15,7 +16,9 @@ if [[ ! -f vendor/lib/libtranscribe.dylib || ! -f vendor/include/transcribe.h ]]
   print "$TC_SHA  $tgz" | shasum -a 256 -c -
   tar -xzf $tgz -C vendor
   cp $native/*.dylib vendor/lib/
-  curl -fsSL -o vendor/include/transcribe.h "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v$TC/include/transcribe.h"
+  curl -fsSL -o vendor/transcribe.h "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v$TC/include/transcribe.h"
+  print "$TC_H_SHA  vendor/transcribe.h" | shasum -a 256 -c -
+  cp vendor/transcribe.h vendor/include/transcribe.h
 fi
 if [[ speech.swift -nt vendor/lib/libclotspeech.dylib ]]; then
   swiftc -O -swift-version 6 -parse-as-library -emit-library -module-name ClotSpeech \
