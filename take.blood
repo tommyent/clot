@@ -144,9 +144,15 @@ pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
     }
     if t.ear.heard {
         if t.ear.fresh || (t.model == .Remote && t.early is .None) { t.work() }
-        let words = t.collect(4000.0)
+        let words = t.collect(1500.0)
+        // The sound is still here, so a model that fails or stalls costs time, not words. Parakeet is the quickest.
+        if words is .None && t.model != .Parakeet {
+            let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
+            let n = Local.run(t.pcm, t.vocab, mut buf)
+            words = reply(n, buf)
+            if words is .Some(_) { t.model = .Parakeet }
+        }
         if words is .None {
-            // The sound is still here: once more with Apple's model before giving up on anyone's words.
             t.model = .Apple
             Apple.begin(t.vocab)
             t.fed = 0

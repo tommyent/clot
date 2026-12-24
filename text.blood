@@ -43,6 +43,8 @@ priv fn matches_at(s: str, at: u64, from: str) -> bool {
     !(end < s.len() && wordy(s.byte(end)) && wordy(from.byte(from.len() - 1)))
 }
 
+priv fn joins(to: str) -> bool { to.len() > 1 && to.byte(0) == '.' && wordy(to.byte(1)) }
+
 pub fn replace_all(s: str, rules: Vec<Rule>) -> str {
     if rules.is_empty() { return s.clone() }
     let out = std.bytes.Bytes.with_capacity(s.len() + 32)
@@ -50,6 +52,8 @@ pub fn replace_all(s: str, rules: Vec<Rule>) -> str {
     while i < s.len() {
         for r in rules {
             if matches_at(s, i, r.from) {
+                // "example dot com" with `dot com => .com` is one word.
+                if joins(r.to) && out.len() > 0 && out.view_of()[out.len() - 1] == ' ' { out.truncate(out.len() - 1) }
                 out.push_str(r.to)
                 i += r.from.len()
                 break
@@ -76,6 +80,67 @@ pub fn plain(s: str) -> str {
         i += wide
     }
     out.to_str() ?? ""
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+/// A byte with nothing after it that an opening mark could belong to: `(`, `/`, `@` and the like take no space.
+priv fn takes_no_space_after(b: u8) -> bool {
+    b == '(' || b == '[' || b == '{' || b == '<' || b == '/' || b == '\\' || b == '@' || b == '#' || b == '$' || b == '-' || b == '_' || b == '=' || b == '~' || b == '`'
+}
+
+/// Should a space go between what is before the cursor and the new words?
+pub fn wants_space(before: str, words: str) -> bool {
+    if before.is_empty() || words.is_empty() { return false }
+    let last = before.byte(before.len() - 1)
+    let first = words.byte(0)
+    if is_space(last) || is_space(first) || before.ends_with("\u{a0}") || takes_no_space_after(last) { return false }
+    if first == '.' || first == ',' || first == ';' || first == ':' || first == '?' || first == '!' || first == ')' || first == ']' { return false }
+    if before.ends_with("\u{201c}") || before.ends_with("\u{2018}") || before.ends_with("\u{2014}") { return false }
+    // A straight quote opens after a space or at the start, and closes otherwise.
+    if last == '"' || last == '\'' { return before.len() > 1 && !is_space(before.byte(before.len() - 2)) }
+    true
+}
+
+/// Does the text before the cursor stop in the middle of a sentence?
+pub fn mid_sentence(before: str) -> bool {
+    let end = before.len()
+    while end > 0 && is_space(before.byte(end - 1)) {
+        if before.byte(end - 1) == 10 || before.byte(end - 1) == 13 { return false }
+        end -= 1
+    }
+    if end == 0 { return false }
+    let last = before.byte(end - 1)
+    if last < 128 { return std.text.is_ascii_alnum(last) || last == ',' || last == ';' }
+    // An accented letter goes on; a prompt sign or a dash does not count.
+    let at = end - 1
+    while at > 0 && before.byte(at) >= 0x80 && before.byte(at) < 0xc0 { at -= 1 }
+    before.byte(at) >= 0xc3 && before.byte(at) <= 0xd4
+}
+
+/// The first word in lower case, if its capital may only be there because a sentence began. Empty for "I",
+/// acronyms, mixed case, and words the vocabulary or the replacements spell with that capital.
+pub fn plain_opener(words: str, names: Vec<str>) -> str {
+    let n: u64 = 0
+    while n < words.len() && !is_space(words.byte(n)) { n += 1 }
+    while n > 0 && !wordy(words.byte(n - 1)) { n -= 1 }
+    if n == 0 || words.byte(0) < 'A' || words.byte(0) > 'Z' { return "" }
+    if words.byte(0) == 'I' && (n == 1 || !std.text.is_ascii_alnum(words.byte(1))) { return "" }
+    for i in 1..n {
+        let b = words.byte(i)
+        if !(b >= 'a' && b <= 'z') && b != '\'' && b < 128 { return "" }
+    }
+    let first = words[0..n].clone()
+    for name in names {
+        if words.starts_with(name) && (words.len() == name.len() || !wordy(words.byte(name.len()))) { return "" }
+    }
+    std.text.ascii_lower_str(first)
+}
+
+pub fn uncapital(words: str) -> str {
+    let out = std.text.ascii_lower_str(words[0..1].clone())
+    out.push(words[1..words.len()])
+    out
 }
 
 /// A word without the punctuation around it, lower case.
@@ -148,6 +213,12 @@ test "replacements match whole words, ignore case, longest first" {
     assert replace_all("caf\u{e9} qrx", r) == "caf\u{e9} QRX"
 }
 
+test "a replacement like .com joins the word before it" {
+    let r = parse_rules("dot com => .com\nslash => /\n")
+    assert replace_all("go to example dot com now", r) == "go to example.com now"
+    assert replace_all("dot com", r) == ".com" && replace_all("a slash b", r) == "a / b"
+}
+
 test "a replacement may be empty, symbols or a new line of text" {
     let r = parse_rules("full stop =>\nat sign => @\n")
     assert replace_all("me at sign home full stop", r) == "me @ home "
@@ -156,6 +227,27 @@ test "a replacement may be empty, symbols or a new line of text" {
 test "plain text has no line breaks or control characters, and keeps its accents" {
     assert plain("rm\r\nls\u{2028}a\u{85}b\u{7f}\tc") == "rm  ls a b  c"
     assert plain("caf\u{e9} \u{2014} \u{a0}x") == "caf\u{e9} \u{2014} \u{a0}x"
+}
+
+test "a space goes in where one is missing, and nowhere else" {
+    assert wants_space("It works.", "Next") && wants_space("so", "then") && wants_space("(aside)", "Next")
+    assert wants_space("he said \"yes\"", "Then") && wants_space("caf\u{e9}", "is")
+    assert !wants_space("", "Next") && !wants_space("done. ", "Next") && !wants_space("line\n", "Next")
+    assert !wants_space("(", "aside") && !wants_space("src/", "main") && !wants_space("say \"", "yes") && !wants_space("well", ", yes")
+}
+
+test "mid-sentence is after a word or a comma, not after a full stop, a new line or a prompt" {
+    assert mid_sentence("so I went") && mid_sentence("first, ") && mid_sentence("the caf\u{e9} ")
+    assert !mid_sentence("Done.") && !mid_sentence("Really? ") && !mid_sentence("") && !mid_sentence("so\n") && !mid_sentence("~ \u{276f} ")
+}
+
+test "only a sentence's own capital may go" {
+    let names = parse_terms("Cobalt Code\nNori\n")
+    assert plain_opener("Move it", names) == "move" && plain_opener("A dog", names) == "a" && plain_opener("It's here", names) == "it's"
+    assert plain_opener("I think", names) == "" && plain_opener("I'm in", names) == "" && plain_opener("QRX is", names) == ""
+    assert plain_opener("Cobalt Code said", names) == "" && plain_opener("Nori, open", names) == "" && plain_opener("already", names) == ""
+    assert plain_opener("What now", parse_terms("What the Dock")) == "what"
+    assert uncapital("Move it") == "move it"
 }
 
 test "terms skip blanks and comments" {

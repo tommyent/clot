@@ -39,6 +39,7 @@ static void post(int kind) {
 
 static _Atomic int ptt_key = kVK_RightCommand;
 static bool held;
+static _Atomic bool touched = true;  // typed or clicked since the last paste
 static CFMachPortRef tap;
 
 static uint64_t bit_for(int key) {
@@ -57,6 +58,8 @@ static CGEventRef on_key(CGEventTapProxy p, CGEventType type, CGEventRef e, void
         return e;
     }
     if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == OURS) return e;
+    if (type != kCGEventFlagsChanged) touched = true;
+    if (type == kCGEventLeftMouseDown) return e;
     int key = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
     if (type == kCGEventFlagsChanged && key == ptt_key) {
         bool down = CGEventGetFlags(e) & bit_for(key);
@@ -73,7 +76,7 @@ static void tap_thread(void) {
     pthread_setname_np("clot.key");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     while (!AXIsProcessTrusted()) sleep(1);  // starts working the moment access is granted, no relaunch
-    CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventKeyDown);
+    CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown);
     while (!(tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_key, NULL))) sleep(1);
     CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
     CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
@@ -159,6 +162,54 @@ void clot_mic_stop(void) {
     mic_on = false;
 }
 
+// MARK: what is already there
+
+static pid_t pasted_in;
+
+static pid_t front(void) { return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier; }
+
+/// Is the cursor still where the last paste left it, as far as anyone can tell?
+bool clot_undisturbed(void) { return !touched && front() == pasted_in; }
+
+static CFTypeRef ax(AXUIElementRef e, CFStringRef name) {
+    CFTypeRef v = NULL;
+    return AXUIElementCopyAttributeValue(e, name, &v) ? NULL : v;
+}
+
+/// The last characters before the cursor. -1 when the app does not say.
+int64_t clot_before(uint8_t *out, size_t cap) {
+    AXUIElementRef a = AXUIElementCreateApplication(front());
+    AXUIElementSetMessagingTimeout(a, 0.1);  // sound is already being recorded, so this costs no words
+    AXUIElementRef f = ax(a, kAXFocusedUIElementAttribute);
+    CFRelease(a);
+    if (!f) return -1;
+    AXUIElementSetMessagingTimeout(f, 0.1);
+    int64_t got = -1;
+    CFTypeRef sel = ax(f, kAXSelectedTextRangeAttribute);
+    CFRange r;
+    if (sel && AXValueGetValue(sel, kAXValueTypeCFRange, &r) && r.location >= 0) {
+        CFIndex n = MIN(r.location, 40);
+        CFRange want = CFRangeMake(r.location - n, n);
+        if (!n) got = 0;
+        else {
+            AXValueRef v = AXValueCreate(kAXValueTypeCFRange, &want);
+            CFTypeRef s = NULL;
+            if (!AXUIElementCopyParameterizedAttributeValue(f, kAXStringForRangeParameterizedAttribute, v, &s) && s && CFGetTypeID(s) == CFStringGetTypeID())
+                got = give((__bridge NSString *)s, out, cap);
+            if (s) CFRelease(s);
+            CFRelease(v);
+        }
+    }
+    if (sel) CFRelease(sel);
+    CFRelease(f);
+    return got;
+}
+
+/// Does macOS know this lower-case spelling? Names and weekdays are only known with a capital.
+bool clot_is_word(const uint8_t *p, size_t n) {
+    return ![NSSpellChecker.sharedSpellChecker checkSpellingOfString:str(p, n) startingAt:0 language:@"en" wrap:NO inSpellDocumentWithTag:0 wordCount:NULL].length;
+}
+
 // MARK: paste
 
 static NSArray<NSPasteboardItem *> *saved;
@@ -189,6 +240,8 @@ void clot_paste(const uint8_t *p, size_t n) {
     [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];  // dictation stays off Universal Clipboard
     [pb writeObjects:@[it]];
     NSInteger mine = pasted_at = pb.changeCount;
+    pasted_in = front();
+    touched = false;
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     for (int down = 1; down >= 0; down--) {
         CGEventRef e = CGEventCreateKeyboardEvent(src, kVK_ANSI_V, down);
