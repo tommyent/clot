@@ -1,4 +1,5 @@
 .blood/
+.build/
 .rounds/
 build/
 vendor/
