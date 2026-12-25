@@ -196,20 +196,22 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     Mac.set_key(key_code(s.key))
     let last = ""
     let last_words = ""
-    Mac.icon(if Mac.access() == 0 { 0 } else { 2 })
+    let access = Mac.access()
+    Mac.icon(if access == 0 { 0 } else { 2 })
     draw_menu(s, last, have)
 
     let raw: Vec<f32> = Vec.filled(96_000, 0.0f32)
     let deferred: Vec<i32> = []
     loop {
-        let waiting = Mac.access() != 0
-        let ev = if deferred.is_empty() { Mac.next(if waiting { 1000.0 } else { -1.0 }) } else {
+        let ev = if deferred.is_empty() { Mac.next(if access != 0 { 1000.0 } else { -1.0 }) } else {
             let head = deferred[0]
             deferred = deferred.slice(1, deferred.len())
             head
         }
-        if waiting && Mac.access() == 0 {
-            Mac.icon(0)
+        let now_access = Mac.access()
+        if now_access != access {
+            access = now_access
+            Mac.icon(if access == 0 { 0 } else { 2 })
             draw_menu(s, last, have)
         }
         if ev == EV_FETCHED {
