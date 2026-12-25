@@ -10,6 +10,12 @@
 
 macOS 26 or later, Apple silicon.
 
+## Download
+
+1. [Download Clot](https://github.com/tommyent/clot/releases/latest) and open the DMG.
+2. Drag Clot to Applications and open it.
+3. Allow **Microphone** and **Accessibility**, then hold Right Command to talk. You can change the key in Clot's menu.
+
 ## How it works
 
 Clot lives in the menu bar. Hold the talk key, speak, and release to paste at the cursor in whichever app is in front.
