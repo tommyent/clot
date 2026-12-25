@@ -20,7 +20,7 @@ if [[ ! -f vendor/lib/libtranscribe.dylib || ! -f vendor/include/transcribe.h ]]
   print "$TC_H_SHA  vendor/transcribe.h" | shasum -a 256 -c -
   cp vendor/transcribe.h vendor/include/transcribe.h
 fi
-if [[ speech.swift -nt vendor/lib/libclotspeech.dylib || build.sh -nt vendor/lib/libclotspeech.dylib ]]; then
+if [[ ! -f vendor/lib/libclotspeech.dylib || speech.swift -nt vendor/lib/libclotspeech.dylib || build.sh -nt vendor/lib/libclotspeech.dylib ]]; then
   swiftc -O -swift-version 6 -parse-as-library -emit-library -module-name ClotSpeech \
     -target arm64-apple-macos26.0 speech.swift -o vendor/lib/libclotspeech.dylib
 fi
