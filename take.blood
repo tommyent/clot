@@ -14,7 +14,8 @@ pub extern service Apple {
 
 pub extern service Local {
     fn open(path: std.ffi.CStr) -> i32 = "clot_local_open"
-    fn run(pcm: [f32], vocab: [u8], mut out: [u8]) -> i64 = "clot_local_run"
+    fn start(pcm: [f32], vocab: [u8]) = "clot_local_start"
+    fn result(ms: f64, mut out: [u8]) -> i64 = "clot_local_result"
 }
 
 pub extern service Net {
@@ -32,6 +33,9 @@ const SENTENCE: u64 = 6 * clot.audio.RATE
 const PART: u64 = 20 * clot.audio.RATE
 const PART_PAUSE: u64 = 15
 const REPLY: u64 = 65_536
+/// Milliseconds Parakeet may take after release before Apple's words will do as well. It needs the graphics chip and
+/// a free core, so a Mac that is busy building can hold it up for seconds; Apple's model hardly notices.
+const PATIENCE: f64 = 200.0
 
 pub struct Take {
     model: Model
@@ -43,7 +47,7 @@ pub struct Take {
     /// How much of `pcm` the ear has listened to, and Apple has been fed.
     listened: u64 = 0
     fed: u64 = 0
-    /// The local model's words for this part so far.
+    /// The remote model's words.
     early: Option<str> = .None
     /// Finished parts.
     parts: Vec<str> = []
@@ -52,7 +56,7 @@ pub struct Take {
 }
 
 pub fn Take.start(model: Model, move vocab: str, move remote: Remote) -> Take needs { Apple } {
-    if model == .Apple { Apple.begin(vocab) }
+    if model != .Remote { Apple.begin(vocab) }
     Take { model, vocab, remote }
 }
 
@@ -62,36 +66,47 @@ priv fn reply(n: i64, buf: Vec<u8>) -> Option<str> {
     .Some(s.trim().clone())
 }
 
-/// Runs the model on the whole part. For Apple it only says "that was all"; `collect` picks the words up.
+/// Runs the model on the whole part. Apple is only told "that was all"; `collect` picks the words up.
+/// Apple always listens along with Parakeet, to step in when that one is late.
 /// The next take opens at once and hears the part again during the pause, so the sentence keeps its shape if talk goes on.
 priv fn Take.work(mut t: Take) needs { Apple, Local, Net } {
     t.runs += 1
     match t.model {
-        .Apple => {
-            Apple.finish()
-            Apple.begin(t.vocab)
-            t.fed = 0
-        }
-        .Parakeet => {
-            let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
-            let n = Local.run(t.pcm, t.vocab, mut buf)
-            t.early = reply(n, buf)
-        }
+        .Apple => {}
+        .Parakeet => Local.start(t.pcm, t.vocab)
         .Remote => t.early = ask(t.remote, t.vocab, t.pcm)
+    }
+    if t.model != .Remote {
+        Apple.finish()
+        Apple.begin(t.vocab)
+        t.fed = 0
     }
     t.ear.covered()
 }
 
-/// The words for the current part. Waits for Apple if it is not done yet.
-priv fn Take.collect(mut t: Take, ms: f64) -> Option<str> needs { Apple } {
-    if t.model != .Apple { return std.mem.take(mut t.early) }
+/// The words for the current part, waiting up to `ms` for them.
+priv fn Take.collect(mut t: Take, ms: f64) -> Option<str> needs { Apple, Local } {
+    match t.model {
+        .Apple => from_apple(ms)
+        .Parakeet => from_local(ms)
+        .Remote => std.mem.take(mut t.early)
+    }
+}
+
+priv fn from_apple(ms: f64) -> Option<str> needs { Apple } {
     let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
     let n = Apple.result(ms, mut buf)
     reply(n, buf)
 }
 
+priv fn from_local(ms: f64) -> Option<str> needs { Local } {
+    let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
+    let n = Local.result(ms, mut buf)
+    reply(n, buf)
+}
+
 priv fn Take.feed_apple(mut t: Take) needs { Apple } {
-    if t.model != .Apple { return }
+    if t.model == .Remote { return }
     // The words someone may be waiting for go first; hearing the part again can wait until they are done.
     if t.fed == 0 && !t.ear.fresh && t.ear.heard && !Apple.done() { return }
     if t.fed < t.pcm.len() { Apple.feed(t.pcm.view_of()[t.fed..t.pcm.len()]) }
@@ -114,13 +129,10 @@ pub fn Take.hear(mut t: Take, sound: [f32]) needs { Apple, Local, Net } {
     if t.pcm.len() > SENTENCE && t.ear.heard && !t.ear.fresh && t.ear.quiet >= PART_PAUSE { t.maybe_close() }
 }
 
-priv fn Take.maybe_close(mut t: Take) needs { Apple } {
-    if t.model == .Remote || (t.model == .Apple && !Apple.done()) { return }
+priv fn Take.maybe_close(mut t: Take) needs { Apple, Local } {
+    if t.model == .Remote { return }
     let .Some(words) = t.collect(0.0) else { return }
-    if t.pcm.len() < PART && !clot.text.ends_sentence(words) {
-        t.early = .Some(words)
-        return
-    }
+    if t.pcm.len() < PART && !clot.text.ends_sentence(words) { return }
     if !words.is_empty() { t.parts.push(move words) }
     t.pcm.clear()
     t.listened = 0
@@ -128,7 +140,7 @@ priv fn Take.maybe_close(mut t: Take) needs { Apple } {
     t.early = .None
     t.ear.heard = false
     // The open take may have heard the part that just closed.
-    if t.model == .Apple { Apple.begin(t.vocab) }
+    Apple.begin(t.vocab)
 }
 
 /// Is there speech that no transcript covers yet?
@@ -144,12 +156,21 @@ pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
     }
     if t.ear.heard {
         if t.ear.fresh || (t.model == .Remote && t.early is .None) { t.work() }
-        let words = t.collect(1500.0)
+        let words = t.collect(if t.model == .Parakeet { PATIENCE } else { 1500.0 })
+        if words is .None && t.model == .Parakeet {
+            // Whichever is done first, for up to 8 seconds.
+            for _ in 0..400 {
+                words = from_apple(10.0)
+                // Apple hearing nothing is no answer while the other may still have heard something.
+                if words is .Some(w) && !w.is_empty() { t.model = .Apple; break }
+                words = from_local(10.0)
+                if words is .Some(_) { break }
+            }
+        }
         // The sound is still here, so a model that fails or stalls costs time, not words. Parakeet is the quickest.
         if words is .None && t.model != .Parakeet {
-            let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
-            let n = Local.run(t.pcm, t.vocab, mut buf)
-            words = reply(n, buf)
+            Local.start(t.pcm, t.vocab)
+            words = from_local(8000.0)
             if words is .Some(_) { t.model = .Parakeet }
         }
         if words is .None {

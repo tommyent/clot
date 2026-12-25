@@ -131,7 +131,8 @@ fn open_parakeet(path: str) -> bool needs { Local, std.sys.Fs } {
     if !ok { return false }
     // The first run compiles the GPU code. Do it now, not under someone's first sentence.
     let buf: Vec<u8> = Vec.filled(1024, 0u8)
-    let _ = Local.run(Vec.filled(clot.audio.RATE, 0.0f32), "", mut buf)
+    Local.start(Vec.filled(clot.audio.RATE, 0.0f32), "")
+    let _ = Local.result(20_000.0, mut buf)
     true
 }
 
@@ -292,7 +293,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Stdio } fails { std
                         Mac.paste(text)
                         last_words = text.clone()
                         let took = Mac.since_up()
-                        last = if t.model == model { "Last: ${took.to_u64()} ms after release" } else { "Last: that model failed, ${t.model} stepped in" }
+                        last = if t.model == model { "Last: ${took.to_u64()} ms after release" } else { "Last: ${took.to_u64()} ms, ${t.model} stepped in" }
                         note("$home/timing.log", "${t.model}\t${t.pcm.len() / 16} ms sound\t$quiet ms quiet before release\t${first_sound / 1_000_000} ms to first sound\t${took.to_u64()} ms release to paste\t${t.runs} runs\n")
                     }
                     Mac.icon(0)
@@ -333,7 +334,7 @@ fn bench(args: Vec<str>) needs { Apple, Local, Net, std.sys.Fs, std.sys.Clock, s
     let gap = (std.num.parse_u64(args[2]) ?? 200) * 16
     let path = std.sys.Env.var("CLOT_PARAKEET") ?? ""
     if !open_parakeet(path) && model == .Parakeet { std.sys.Stdio.write_out("cannot open $path\n")?; return }
-    if model != .Parakeet { warm_apple() }
+    if model != .Remote { warm_apple() }
     let terms = (std.sys.Env.var("CLOT_TERMS") ?? "").replace(",", "\n")
     for a in 3..args.len() {
         let bytes = std.sys.Fs.read(args[a])?
@@ -364,7 +365,7 @@ fn bench(args: Vec<str>) needs { Apple, Local, Net, std.sys.Fs, std.sys.Clock, s
         let words = polish(t.release() ?? "(failed)", [], "light")
         let now = std.perf.now_ns()
         let wait = if now > due { (now - due) / 100_000 } else { 0 }
-        std.sys.Stdio.write_out("${args[1]}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\t$words\n")?
+        std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\t$words\n")?
     }
 }
 
