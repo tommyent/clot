@@ -47,6 +47,8 @@ const EV_CANCEL: i32 = 3
 const EV_MENU: i32 = 4
 const EV_FETCHED: i32 = 5
 const EV_REWRITE: i32 = 6
+/// Full cleanup: the same, by itself, right after a dictation has landed.
+const EV_AUTO: i32 = 7
 
 const PARAKEET_URL: str = "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/main/parakeet-tdt_ctc-110m-Q8_0.gguf"
 const PARAKEET_SHA: str = "7dd44c74a331d788a4e5f8b16913b3feb29ced22cf5613aad0e0f6cd30516296"
@@ -210,7 +212,8 @@ fn draw_menu(s: Settings, last: str, have_parakeet: bool) needs { Mac } {
     line(3, "Remote: ${s.remote_model}", s.model == "remote")
     line(0, "Cleanup", false)
     line(11, "Off, word for word", s.cleanup == "off")
-    line(12, "Light: no ums, no stutters", s.cleanup != "off")
+    line(12, "Light: no ums, no stutters", s.cleanup != "off" && s.cleanup != "full")
+    line(13, "Full: also rewrites, just after the words land", s.cleanup == "full")
     line(0, "Hold to talk", false)
     line(21, "Right Command", key_code(s.key) == 54)
     line(22, "Right Option", key_code(s.key) == 61)
@@ -298,6 +301,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if pick == 3 { s.model = "remote" }
             if pick == 11 { s.cleanup = "off" }
             if pick == 12 { s.cleanup = "light" }
+            if pick == 13 { s.cleanup = "full" }
             if pick == 21 { s.key = "right_command" }
             if pick == 22 { s.key = "right_option" }
             if pick == 23 { s.key = "right_control" }
@@ -317,15 +321,18 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             }
             draw_menu(s, last, have)
         }
-        if ev == EV_REWRITE {
+        if ev == EV_REWRITE || ev == EV_AUTO {
+            let auto = ev == EV_AUTO
             let fresh = other.is_empty()
             let new: Option<str> = .None
             if !last_words.is_empty() && Mac.undisturbed() {
                 if !fresh { new = .Some(other.clone()) } else if Editor.ready() == 1 {
-                    Mac.show(s.drop != "off", 0)
-                    Mac.level(0.05)
+                    if !auto {
+                        Mac.show(s.drop != "off", 0)
+                        Mac.level(0.05)
+                    }
                     new = rewritten(last_words, mut deferred)
-                    Mac.hide(0)
+                    if !auto { Mac.hide(0) }
                 }
             }
             let done = false
@@ -336,8 +343,9 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     last_words = w.clone()
                 }
             }
-            if !done { Mac.beep() }
-            last = if !done { "Couldn't rewrite: nothing changed" } else if fresh { "Last: rewritten" } else { "Last: put back" }
+            if !done && !auto { Mac.beep() }
+            if auto { note("$home/timing.log", "Rewrite\t${last_words.len()} characters\t${Mac.since_up().to_u64()} ms after release\t${if done { "done" } else { "left as it was" }}\n") }
+            if done || !auto { last = if !done { "Couldn't rewrite: nothing changed" } else if fresh { "Last: rewritten" } else { "Last: put back" } }
             draw_menu(s, last, have)
         }
         if ev == EV_DOWN {
@@ -399,6 +407,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                         Mac.paste(text)
                         last_words = text.clone()
                         other = ""
+                        if s.cleanup == "full" { deferred.push(EV_AUTO) }
                         let took = Mac.since_up()
                         last = if t.model == model { "Last: ${took.to_u64()} ms after release" } else { "Last: ${took.to_u64()} ms, ${t.model} stepped in" }
                         note("$home/timing.log", "${t.model}\t${t.total / 16} ms sound\t$quiet ms quiet before release\t${first_sound / 1_000_000} ms to first sound\t${took.to_u64()} ms release to paste\t${t.runs} runs\t${gap / 1_000_000} ms longest tick\t${t.pcm.len() / 16} ms left at release\n")
