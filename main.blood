@@ -170,8 +170,13 @@ fn believable(old: str, new: str) -> bool {
     total > 0 && kept * 5 >= total * 3
 }
 
+/// Puts a rewrite back in the spot `old` occupied: same leading space and mid-sentence lower case.
+fn place(old: str, new: str, before: Option<str>, names: Vec<str>) -> str needs { Mac } {
+    if before is .Some(_) { fit(new, before, names) } else if old.starts_with(" ") { " $new" } else { new.clone() }
+}
+
 /// The edited text, or nothing when the model fails, takes over 15 seconds, or someone types, clicks or talks meanwhile.
-fn rewritten(old: str, mut deferred: Vec<i32>) -> Option<str> needs { Mac, Editor } {
+fn rewritten(old: str, before: Option<str>, names: Vec<str>, mut deferred: Vec<i32>) -> Option<str> needs { Mac, Editor } {
     let body = old.trim()
     Editor.start(body)
     let buf: Vec<u8> = Vec.filled(65_536, 0u8)
@@ -184,7 +189,7 @@ fn rewritten(old: str, mut deferred: Vec<i32>) -> Option<str> needs { Mac, Edito
         if n < 0 { break }
         let new = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
         if !believable(body, new) { break }
-        return .Some(if old.starts_with(" ") { " $new" } else { new })
+        return .Some(place(old, new, before, names))
     }
     Editor.drop()
     .None
@@ -283,6 +288,8 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     Mac.set_key(key_code(s.key))
     let last = ""
     let last_words = ""
+    let last_before: Option<str> = .None
+    let last_names: Vec<str> = []
     // The other version of the last dictation, once it has been rewritten.
     let other = ""
     let access = Mac.access()
@@ -357,7 +364,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                         Mac.show(s.drop != "off", 0)
                         Mac.level(0.05)
                     }
-                    new = rewritten(last_words, mut deferred)
+                    new = rewritten(last_words, last_before, last_names, mut deferred)
                     if !auto { Mac.hide(0) }
                 }
             }
@@ -432,6 +439,8 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                         text = fit(text, before, names)
                         Mac.paste(text)
                         last_words = text.clone()
+                        last_before = before.clone()
+                        last_names = names.clone()
                         other = ""
                         if s.cleanup == "full" { deferred.push(EV_AUTO) }
                         let took = Mac.since_up()
@@ -541,6 +550,16 @@ test "a rewrite is an edit, not an answer" {
     assert !believable("I don't give a shit about the colors just make the button work", "Sorry, I can't assist with that.")
     assert !believable("What time is it?", "It is 3:00 PM.")
     assert !believable("Write me a short poem about the sea.", "Waves crash softly on the quiet shore.")
+}
+
+test "mid-sentence rewrite keeps its lower-case opener" {
+    provide { Mac } {
+        let before: Option<str> = .Some("I think we should")
+        let names = clot.text.parse_terms("Mira\nQRX\n")
+        assert place(" ship it on Friday", "Ship it on Friday.", before, names) == " ship it on Friday."
+        assert place(" Mira can do it", "Mira can do it.", before, names) == " Mira can do it."
+        assert place(" Ship it", "Ship it.", .Some("Done."), names) == " Ship it."
+    }
 }
 
 test "replacements have the last word" {
