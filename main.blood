@@ -69,7 +69,7 @@ struct Settings {
     /// Keep the sound and text of each dictation in this Mac's Clot folder for 30 days.
     keep: str = "off"
     remote_url: str = "https://api.openai.com/v1/audio/transcriptions"
-    remote_model: str = "gpt-4o-mini-transcribe"
+    remote_model: str = "gpt-transcribe"
 }
 
 fn pick(c: std.json.Cursor, name: str, other: str) -> str {
@@ -830,6 +830,7 @@ priv fn sample(b: [u8]) -> f32 {
 
 /// `clot bench <apple|parakeet|remote> <gap ms> <clip.f32>...`: plays clips at speaking speed through the same code as
 /// the app and prints the wait after release. The gap is the quiet between the last word and the key coming up.
+/// `CLOT_URL` and `CLOT_MODEL` name the remote model.
 /// Set `CLOT_FULL=on` to time Full cleanup at speaking pace, or `CLOT_FULL=after` for post-release only.
 fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let model = model_of(args[1])
@@ -851,7 +852,7 @@ fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.
             seed = (seed * 48_271) % 2_147_483_647
             clip.push((seed % 17).to_f32() / 40_000.0f32 - 0.0002f32)
         }
-        let t = Take.start(model, terms.clone(), Remote { url: std.sys.Env.var("CLOT_URL") ?? "", model: "bench" })
+        let t = Take.start(model, terms.clone(), Remote { url: std.sys.Env.var("CLOT_URL") ?? "", model: std.sys.Env.var("CLOT_MODEL") ?? "bench" })
         let ahead = Ahead {}
         if mode == "on" && Editor.ready() == 1 { Editor.warm() }
         let start = std.perf.now_ns()
