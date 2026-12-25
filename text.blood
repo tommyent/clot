@@ -451,6 +451,13 @@ priv fn edit_dist(a: str, b: str, limit: u64) -> u64 {
     d[al * stride + bl]
 }
 
+/// Is a near match only near because of an extra word at either end ("a Claude Code"), or a plural ("Claude Codes")?
+priv fn takes_too_much(glued: str, first: u64, last: u64, term: str) -> bool {
+    if glued.len() == term.len() + 1 && glued.starts_with(term) { return true }
+    let ed = edit_dist(glued, term, glued.len() + term.len())
+    edit_dist(glued[first..glued.len()], term, ed) <= ed || edit_dist(glued[0..glued.len() - last], term, ed) <= ed
+}
+
 priv struct VocabTerm {
     raw: str
     letters: str
@@ -600,11 +607,15 @@ pub fn apply_vocab(s: str, names: Vec<str>) -> str {
                 if ok {
                     let glued_b = std.bytes.Bytes.with_capacity(32)
                     let any_listed = false
+                    let first_len: u64 = 0
+                    let last_len: u64 = 0
                     for k in 0..span_try {
                         let w = spans[idx + k]
                         let wl = ascii_letters(s[w.start..w.stem_end])
                         if wl.is_empty() { ok = false; break }
                         if is_listed_term(wl, terms) { any_listed = true }
+                        if k == 0 { first_len = wl.len() }
+                        last_len = wl.len()
                         glued_b.push_str(wl)
                     }
                     let glued = glued_b.to_str() ?? ""
@@ -626,6 +637,7 @@ pub fn apply_vocab(s: str, names: Vec<str>) -> str {
                                 let ed = edit_dist(glued, t.letters, lim)
                                 if ed <= lim { r = 1 + ed }
                             }
+                            if r > 0 && r < 999 && takes_too_much(glued, first_len, last_len, t.letters) { continue }
                             if r < 999 {
                                 if r < cand_rank { cand_rank = r; cand_raw = t.raw.clone(); cand_tied = false }
                                 else if r == cand_rank && t.raw != cand_raw { cand_tied = true }
@@ -722,6 +734,17 @@ test "apply_vocab fixes split compounds, mixed casing, and phonetic sound-alikes
     assert apply_vocab("Check Kestrel's prompt colors.", vocab) == "Check Kestrell's prompt colors."
     assert apply_vocab("Bento is great and work harder.", vocab) == "Bento is great and work harder."
     assert apply_vocab("See https://kestrel.example/hexos for details.", vocab) == "See https://kestrel.example/hexos for details."
+}
+
+test "apply_vocab keeps the words around a term, and its plural" {
+    let vocab = parse_terms("Cobalt Code\nMoonwhisper\nWindscale\nAcme Corp\nQuartz Forms\nCrispbread\nGliderpad Inbox\n")
+    assert apply_vocab("I opened a Cobalt Code session.", vocab) == "I opened a Cobalt Code session."
+    assert apply_vocab("Open a moon whisper window.", vocab) == "Open a Moonwhisper window."
+    assert apply_vocab("Connect to wind scale, so moon whisper works.", vocab) == "Connect to Windscale, so Moonwhisper works."
+    assert apply_vocab("I pay Acme Corp today.", vocab) == "I pay Acme Corp today."
+    assert apply_vocab("The quartz form is there.", vocab) == "The Quartz Forms is there."
+    assert apply_vocab("Two Cobalt Codes ran, and I ate crisp breads.", vocab) == "Two Cobalt Codes ran, and I ate crisp breads."
+    assert apply_vocab("A Moon Whisperer window, a glider pod inbox.", vocab) == "A Moonwhisper window, a Gliderpad Inbox."
 }
 
 test "replacements match whole words, ignore case, longest first" {
