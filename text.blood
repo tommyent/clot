@@ -156,7 +156,7 @@ pub fn uncapital(words: str) -> str {
 }
 
 /// A word without the punctuation around it, lower case.
-priv fn bare(w: str) -> str {
+pub fn bare(w: str) -> str {
     let a: u64 = 0
     let b = w.len()
     while a < b && !wordy_lead(w.byte(a)) { a = next_char(w, a) }

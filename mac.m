@@ -262,34 +262,42 @@ static bool select_before(NSString *s) {
     CFRelease(a);
     if (!f) return false;
     AXUIElementSetMessagingTimeout(f, 0.3);
-    bool ok = false;
     CFIndex n = (CFIndex)s.length;
-    CFRange r, back;
+    CFTypeRef cursor = NULL;
+    AXValueRef want = NULL;
+    CFRange r, w = {0, n};
+    bool ok = false;
     // A terminal lets its screen be selected, but a paste lands at the prompt all the same. Only a field that can be edited counts.
     Boolean edits = false;
     AXUIElementIsAttributeSettable(f, kAXValueAttribute, &edits);
-    CFTypeRef sel = edits ? ax(f, kAXSelectedTextRangeAttribute) : NULL;
-    if (sel && AXValueGetValue(sel, kAXValueTypeCFRange, &r) && r.length == 0 && r.location >= n) {
-        CFRange want = CFRangeMake(r.location - n, n);
-        AXValueRef v = AXValueCreate(kAXValueTypeCFRange, &want);
-        CFTypeRef there = NULL;
-        if (!AXUIElementCopyParameterizedAttributeValue(f, kAXStringForRangeParameterizedAttribute, v, &there) && there
-            && CFGetTypeID(there) == CFStringGetTypeID() && [(__bridge NSString *)there isEqual:s]
-            && !AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, v)) {
-            // Some apps say yes and do nothing, web pages say yes and do it a moment later.
-            // Not while the talk key is down: the microphone is waiting for this to end.
-            for (int i = 0; i < 15 && !ok && !touched && !held; i++) {
-                if (i) usleep(20000);
-                CFTypeRef now = ax(f, kAXSelectedTextRangeAttribute);
-                ok = now && AXValueGetValue(now, kAXValueTypeCFRange, &back) && back.location == want.location && back.length == n;
-                if (now) CFRelease(now);
-            }
-            if (!ok && !touched) AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, sel);  // back to where the cursor was
+    // Both waits end when the talk key goes down: the microphone is waiting for this.
+    // First, the paste itself may not have arrived: a rewrite made while talking is ready before the app has read the clipboard.
+    for (int i = 0; edits && !want && i < 15 && !touched && !held; i++) {
+        if (i) usleep(20000);
+        CFTypeRef sel = ax(f, kAXSelectedTextRangeAttribute), there = NULL;
+        if (sel && AXValueGetValue(sel, kAXValueTypeCFRange, &r) && r.length == 0 && r.location >= n) {
+            w.location = r.location - n;
+            AXValueRef v = AXValueCreate(kAXValueTypeCFRange, &w);
+            if (!AXUIElementCopyParameterizedAttributeValue(f, kAXStringForRangeParameterizedAttribute, v, &there) && there
+                && CFGetTypeID(there) == CFStringGetTypeID() && [(__bridge NSString *)there isEqual:s]) {
+                want = v; cursor = CFRetain(sel);
+            } else CFRelease(v);
+            if (there) CFRelease(there);
         }
-        if (there) CFRelease(there);
-        CFRelease(v);
+        if (sel) CFRelease(sel);
     }
-    if (sel) CFRelease(sel);
+    if (want && !AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, want)) {
+        // Some apps say yes and do nothing, web pages say yes and do it a moment later.
+        for (int i = 0; i < 15 && !ok && !touched && !held; i++) {
+            if (i) usleep(20000);
+            CFTypeRef now = ax(f, kAXSelectedTextRangeAttribute);
+            ok = now && AXValueGetValue(now, kAXValueTypeCFRange, &r) && r.location == w.location && r.length == n;
+            if (now) CFRelease(now);
+        }
+        if (!ok && !touched) AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, cursor);  // back to where it was
+    }
+    if (want) CFRelease(want);
+    if (cursor) CFRelease(cursor);
     CFRelease(f);
     return ok;
 }

@@ -196,6 +196,16 @@ priv fn Take.maybe_close(mut t: Take) needs { Apple, Local } {
 /// Is there speech that no transcript covers yet?
 pub fn Take.unfinished(t: Take) -> bool { t.ear.fresh }
 
+/// The finished transcript of the current open part during a pause, without waiting.
+pub fn Take.draft(t: Take) -> Option<str> needs { Apple, Local } {
+    if t.model == .Remote || !t.ear.heard || t.ear.fresh { return .None }
+    match t.model {
+        .Apple => from_apple(0.0)
+        .Parakeet => from_local(0.0)
+        .Remote => .None
+    }
+}
+
 /// The key came up. `.None` means the model failed; an empty string means nobody spoke.
 pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
     // The last few milliseconds, too short for a whole frame.
