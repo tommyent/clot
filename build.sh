@@ -44,6 +44,14 @@ blood build --release -o build/clot
 app=build/Clot.app
 mkdir -p $app/Contents/MacOS/lib $app/Contents/Resources
 cp Info.plist $app/Contents/
+cp sounds/*.wav $app/Contents/Resources/
+set=build/icon.iconset
+mkdir -p $set
+for s in 16 32 128 256 512; do
+  sips -z $s $s icon.png --out $set/icon_${s}x$s.png > /dev/null
+  sips -z $((s * 2)) $((s * 2)) icon.png --out $set/icon_${s}x$s@2x.png > /dev/null
+done
+iconutil -c icns -o $app/Contents/Resources/icon.icns $set
 cp build/clot $app/Contents/MacOS/clot
 cp vendor/lib/*.dylib $app/Contents/MacOS/lib/
 cp -R $native/licenses $app/Contents/Resources/
