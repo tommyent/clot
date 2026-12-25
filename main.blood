@@ -32,6 +32,11 @@ extern service Mac {
     fn show(drop: bool, sound: i32) = "clot_show"
     fn level(rms: f64) = "clot_level"
     fn hide(sound: i32) = "clot_hide"
+    fn clock() -> i64 = "clot_clock"
+    fn secret() -> bool = "clot_secret"
+    fn keep_open() = "clot_keep_open"
+    fn keep(name: [u8], bytes: [u8]) = "clot_keep"
+    fn keep_show() = "clot_keep_show"
 }
 
 extern service Editor {
@@ -61,6 +66,8 @@ struct Settings {
     key: str = "right_command"
     drop: str = "on"
     sounds: str = "deep_drop"
+    /// Keep the sound and text of each dictation in this Mac's Clot folder for 30 days.
+    keep: str = "off"
     remote_url: str = "https://api.openai.com/v1/audio/transcriptions"
     remote_model: str = "gpt-4o-mini-transcribe"
 }
@@ -78,6 +85,7 @@ fn Settings.parse(json: str) -> Settings {
     s.key = pick(c, "key", s.key)
     s.drop = pick(c, "drop", s.drop)
     s.sounds = pick(c, "sounds", s.sounds)
+    s.keep = pick(c, "keep", s.keep)
     s.remote_url = pick(c, "remote_url", s.remote_url)
     s.remote_model = pick(c, "remote_model", s.remote_model)
     s
@@ -95,12 +103,32 @@ fn Settings.json(s: Settings) -> str {
     b.push_str(std.json.encode(s.drop))
     b.push_str(",\n  \"sounds\": ")
     b.push_str(std.json.encode(s.sounds))
+    b.push_str(",\n  \"keep\": ")
+    b.push_str(std.json.encode(s.keep))
     b.push_str(",\n  \"remote_url\": ")
     b.push_str(std.json.encode(s.remote_url))
     b.push_str(",\n  \"remote_model\": ")
     b.push_str(std.json.encode(s.remote_model))
     b.push_str("\n}\n")
     b.to_str() ?? ""
+}
+
+/// One dictation as it is kept: a .json beside a .wav, both named after the time.
+struct Kept {
+    at: i64
+    model: str
+    /// What the model heard. `.None` when it gave no answer.
+    heard: Option<str>
+    /// What landed, after replacements and light cleanup.
+    typed: str
+    rewritten: str = ""
+    /// What the text says now: a rewrite can be put back.
+    shown: str
+}
+
+fn Kept.json(k: Kept) -> str {
+    let heard = if k.heard is .Some(h) { std.json.encode(h) } else { "null" }
+    "{\"at\": ${k.at}, \"model\": ${std.json.encode(k.model)}, \"heard\": $heard, \"typed\": ${std.json.encode(k.typed)}, \"rewritten\": ${std.json.encode(k.rewritten)}, \"shown\": ${std.json.encode(k.shown)}}\n"
 }
 
 fn model_of(name: str) -> Model {
@@ -507,6 +535,9 @@ fn draw_menu(s: Settings, last: str, have_parakeet: bool) needs { Mac } {
     line(27, "Off", sound_of(s.sounds) == 0)
     line(28, "Deep Drop", sound_of(s.sounds) == 1)
     line(29, "Pin Drip", sound_of(s.sounds) == 2)
+    line(0, "Your dictations", false)
+    line(25, "Keep on this Mac for 30 days", s.keep == "on")
+    line(35, "Show Them in Finder…", false)
     line(-1, "", false)
     line(31, "Vocabulary…", false)
     line(32, "Replacements…", false)
@@ -545,6 +576,9 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let pending: Option<Ahead> = .None
     // The other version of the last dictation, once it has been rewritten.
     let other = ""
+    // The last dictation as it was kept, if it was, and what the rewrite made of it.
+    let kept: Option<Kept> = .None
+    Mac.keep_open()
     let access = Mac.access()
     Mac.icon(if access == 0 { 0 } else { 2 })
     Mac.show_open()
@@ -592,6 +626,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if pick == 22 { s.key = "right_option" }
             if pick == 23 { s.key = "right_control" }
             if pick == 24 { s.key = "fn" }
+            if pick == 25 { s.keep = if s.keep == "on" { "off" } else { "on" } }
             if pick == 26 { s.drop = if s.drop == "off" { "on" } else { "off" } }
             if pick == 27 { s.sounds = "off" }
             if pick == 28 { s.sounds = "deep_drop" }
@@ -600,6 +635,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if pick == 32 { Mac.open_path(rules_path) }
             if pick == 33 { Mac.open_path(settings_path) }
             if pick == 34 { Mac.ask_key(s.remote_url) }
+            if pick == 35 { Mac.keep_show() }
             if pick == 90 || pick == 91 { Mac.settings(pick) }
             if pick < 30 {
                 save(settings_path, s.json())
@@ -648,6 +684,13 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                         done = true
                         other = last_words.clone()
                         last_words = w.clone()
+                        if std.mem.take(mut kept) is .Some(was) {
+                            let k = was
+                            if fresh { k.rewritten = w.clone() }
+                            k.shown = w.clone()
+                            Mac.keep("${k.at}.json", k.json())
+                            kept = .Some(k)
+                        }
                     }
                 }
             }
@@ -682,6 +725,9 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             Mac.show(s.drop != "off", sound_of(s.sounds))
             let r = clot.audio.Resampler.new(rate)
             let first_sound: u64 = 0
+            let keep = s.keep == "on" && !Mac.secret()
+            let all: Vec<f32> = []
+            kept = .None
             let end = EV_CANCEL
             let tick = std.perf.now_ns()
             let gap: u64 = 0
@@ -695,6 +741,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 let sound: Vec<f32> = []
                 r.push(raw.view_of()[0..n], mut sound)
                 t.hear(sound)
+                if keep { for x in sound { all.push(x) } }
                 if full { ahead.step(t, rules) }
                 if !sound.is_empty() { Mac.level(clot.audio.loudness(sound)) }
                 if e == EV_UP || e == EV_CANCEL { end = e; break }
@@ -709,9 +756,12 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     let sound: Vec<f32> = []
                     r.push(raw.view_of()[0..n], mut sound)
                     t.hear(sound)
+                    if keep { for x in sound { all.push(x) } }
                 }
                 let quiet = t.ear.quiet * 20
                 let words = t.release()
+                let heard = words.clone()
+                let typed = ""
                 if words is .Some(w) {
                     let text = polish(w, rules, s.cleanup)
                     if !text.is_empty() {
@@ -719,6 +769,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                         Mac.paste(text)
                         pasted_ns = std.perf.now_ns()
                         last_words = text.clone()
+                        typed = text.clone()
                         last_before = before.clone()
                         last_names = names.clone()
                         other = ""
@@ -740,6 +791,13 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     if full { ahead.drop() }
                     last = "The model gave no answer"
                     Mac.icon(2)
+                }
+                if keep {
+                    // Also when nothing came out: those are the ones to learn from.
+                    let k = Kept { at: Mac.clock(), model: "${t.model}", heard, typed: typed.clone(), shown: typed }
+                    Mac.keep("${k.at}.wav", wav(all).view_of())
+                    Mac.keep("${k.at}.json", k.json())
+                    kept = .Some(k)
                 }
             } else {
                 if full { ahead.drop() }
@@ -851,8 +909,17 @@ test "settings survive a round trip, and bad ones fall back" {
     let back = Settings.parse(s.json())
     assert back.drop == "on" && sound_of(Settings.parse("{\"sounds\": \"off\"}").sounds) == 0 && sound_of(back.sounds) == 1
     assert back.model == "parakeet" && back.key == "fn" && back.remote_url == s.remote_url && back.cleanup == "light"
-    assert Settings.parse("not json").model == "apple"
+    assert Settings.parse("not json").model == "apple" && Settings.parse("not json").keep == "off"
+    assert Settings.parse(Settings { keep: "on" }.json()).keep == "on"
     assert Settings.parse("{\"model\": 3, \"key\": \"fn\"}").key == "fn"
+}
+
+test "a kept dictation is valid JSON, whatever was said" {
+    let k = Kept { at: 1_766_600_000_000, model: "Parakeet", heard: .Some("say \"hi\"\nnow"), typed: "Say \"hi\"", shown: "Say \"hi\"" }
+    let c = std.json.Cursor.new(k.json())
+    assert pick(c, "heard", "") == "say \"hi\"\nnow" && pick(c, "shown", "") == "Say \"hi\"" && pick(c, "rewritten", "-") == ""
+    k.heard = .None
+    assert k.json().contains("\"heard\": null")
 }
 
 test "a rewrite is an edit, not an answer" {

@@ -187,8 +187,12 @@ static CFTypeRef ax(AXUIElementRef e, CFStringRef name) {
     return AXUIElementCopyAttributeValue(e, name, &v) ? NULL : v;
 }
 
+static bool secret;  // the cursor was in a password field at key down
+
 /// The last characters before the cursor. -1 when the app does not say.
 int64_t clot_before(uint8_t *out, size_t cap) {
+    // Browsers and most password fields switch this on while they have the cursor.
+    secret = IsSecureEventInputEnabled();
     AXUIElementRef a = AXUIElementCreateApplication(front());
     AXUIElementSetMessagingTimeout(a, 0.1);  // sound is already being recorded, so this costs no words
     AXUIElementRef f = ax(a, kAXFocusedUIElementAttribute);
@@ -196,6 +200,8 @@ int64_t clot_before(uint8_t *out, size_t cap) {
     if (!f) return -1;
     AXUIElementSetMessagingTimeout(f, 0.1);
     int64_t got = -1;
+    CFTypeRef kind = ax(f, kAXSubroleAttribute);
+    if (kind) { secret = secret || CFEqual(kind, kAXSecureTextFieldSubrole); CFRelease(kind); }
     CFTypeRef sel = ax(f, kAXSelectedTextRangeAttribute);
     CFRange r;
     if (sel && AXValueGetValue(sel, kAXValueTypeCFRange, &r) && r.location >= 0) {
@@ -560,4 +566,62 @@ int32_t clot_fetch_state(void) {
 int64_t clot_home(uint8_t *out, size_t cap) {
     NSURL *u = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
     return give([u.path stringByAppendingPathComponent:@"Clot"], out, cap);
+}
+
+// MARK: kept dictations
+
+static dispatch_queue_t keeper;
+
+static NSString *kept_in(void) {
+    NSURL *u = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
+    return [u.path stringByAppendingPathComponent:@"Clot/dictations"];
+}
+
+/// For this account only, and left out of Time Machine, which would hold on to them for longer than 30 days.
+static void keep_folder(NSString *dir) {
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+    [[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+}
+
+/// Deletes what is older than 30 days, and only files Clot named itself: 13 digits (the time), then .wav or .json.
+static void keep_tidy(NSString *dir, double now) {
+    NSCharacterSet *other = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet;
+    for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+        NSString *at = f.stringByDeletingPathExtension, *ext = f.pathExtension;
+        if (at.length != 13 || [at rangeOfCharacterFromSet:other].length || !([ext isEqual:@"wav"] || [ext isEqual:@"json"])) continue;
+        if (now - at.doubleValue > 30 * 86400e3) [NSFileManager.defaultManager removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
+    }
+}
+
+static void keep_write(NSString *dir, NSString *name, NSData *d) {
+    keep_folder(dir);
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    if ([d writeToFile:path options:NSDataWritingAtomic error:nil])
+        [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
+}
+
+int64_t clot_clock(void) { return (int64_t)(NSDate.date.timeIntervalSince1970 * 1000); }
+/// When nothing was touched since the last paste, `secret` still speaks for the same field.
+bool clot_secret(void) { return secret || IsSecureEventInputEnabled(); }
+
+/// Old ones go even when keeping is switched off, so this runs from the start and every hour.
+void clot_keep_open(void) {
+    static dispatch_source_t timer;
+    keeper = dispatch_queue_create("clot.keep", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, keeper);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 3600 * NSEC_PER_SEC, 60 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { keep_tidy(kept_in(), clot_clock()); } });
+    dispatch_resume(timer);
+}
+
+/// Writes one file in the background, so nobody waits for the disk.
+void clot_keep(const uint8_t *name, size_t name_n, const uint8_t *p, size_t n) {
+    NSString *f = str(name, name_n);
+    NSData *d = [NSData dataWithBytes:p length:n];
+    dispatch_async(keeper, ^{ @autoreleasepool { keep_write(kept_in(), f, d); } });
+}
+
+void clot_keep_show(void) {
+    keep_folder(kept_in());
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:kept_in() isDirectory:YES]];
 }
