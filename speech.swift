@@ -165,6 +165,157 @@ private func containsCue(_ low: String, _ cues: [String]) -> Bool {
     return false
 }
 
+private let abbreviations: Set<String> = [
+    "dr.", "mr.", "mrs.", "ms.", "st.", "prof.", "jr.", "sr.", "vs.", "etc.",
+    "no.", "inc.", "ltd.", "co.", "approx.", "a.m.", "p.m.",
+]
+
+private let fillers: Set<String> = ["um", "uh", "umm", "uhh", "uhm", "erm", "hmm"]
+
+private let deliberateDoubles: Set<String> = [
+    "that", "had", "very", "no", "really", "way", "much", "many", "long", "far", "so", "ha", "bye",
+]
+
+private let crossCorrectionOpeners: [String] = [
+    "actually", "no wait", "no sorry", "wait", "sorry", "no,", "i mean",
+    "scratch that", "never mind", "nevermind", "make that", "change that",
+    "or rather", "instead", "hold on", "correction", "oops", "whoops",
+]
+
+private let questionOpeners: [String] = [
+    "can you ", "could you ", "would you ", "will you ", "do you ", "did you ", "does ",
+    "is it ", "is there ", "are you ", "are there ", "have you ", "should we ", "should i ",
+    "what ", "where ", "when ", "why ", "how ", "who ", "which ",
+]
+
+private func splitSentences(_ text: String) -> [String] {
+    let chars = Array(text)
+    var out: [String] = []
+    var start = 0
+    var i = 0
+    while i < chars.count {
+        let ch = chars[i]
+        if (ch == "." || ch == "?" || ch == "!") && i + 2 < chars.count && chars[i + 1] == " " {
+            var nextIdx = i + 1
+            while nextIdx < chars.count && chars[nextIdx] == " " { nextIdx += 1 }
+            if nextIdx < chars.count && chars[nextIdx].isUppercase {
+                var isAbbr = false
+                if ch == "." {
+                    var wStart = i
+                    while wStart > start && chars[wStart - 1] != " " { wStart -= 1 }
+                    let word = String(chars[wStart...i]).lowercased()
+                    if word.count <= 2 || abbreviations.contains(word) || word.dropLast().contains(".") {
+                        isAbbr = true
+                    }
+                }
+                if !isAbbr {
+                    out.append(String(chars[start...i]).trimmingCharacters(in: .whitespaces))
+                    start = nextIdx
+                    i = nextIdx
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if start < chars.count {
+        let tail = String(chars[start...]).trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty { out.append(tail) }
+    }
+    return out
+}
+
+private func startsWithCrossCorrection(_ sentence: String) -> Bool {
+    let low = sentence.lowercased().trimmingCharacters(in: .whitespaces)
+    for cue in crossCorrectionOpeners {
+        if low == cue || low.hasPrefix(cue + " ") || low.hasPrefix(cue + ",") || low.hasPrefix(cue + ".") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Conservative check: true only when a sentence is already properly capitalized, punctuated,
+/// reasonably short, and free of fillers, stutters, self-corrections, or misplaced question marks.
+private func sentenceIsClean(_ s: String) -> Bool {
+    let trimmed = s.trimmingCharacters(in: .whitespaces)
+    guard let first = trimmed.first, let last = trimmed.last else { return true }
+    guard (first.isUppercase || first.isNumber || first == "\"" || first == "\u{201c}" || first == "("),
+          (last == "." || last == "?" || last == "!") else { return false }
+    let tokens = trimmed.split(whereSeparator: \.isWhitespace)
+    if tokens.count > 22 { return false }
+    var span = 0
+    for t in tokens {
+        span += 1
+        if span > 16 { return false }
+        if let lc = t.last, ",.;:?!—–".contains(lc) { span = 0 }
+    }
+    let low = trimmed.lowercased()
+    if last == "." {
+        for q in questionOpeners where low.hasPrefix(q) { return false }
+    }
+    if containsCue(low, correctionCues) || containsCue(low, ["you know"]) { return false }
+    var prev1 = ""
+    for (idx, tok) in tokens.enumerated() {
+        let raw = String(tok)
+        if raw == "i" || raw.hasPrefix("i'") || raw.hasPrefix("i\u{2019}") { return false }
+        let b = bareWord(tok)
+        if fillers.contains(b) { return false }
+        if !b.isEmpty && b == prev1 && !deliberateDoubles.contains(b) { return false }
+        if idx >= 3 {
+            let bPrev2 = bareWord(tokens[idx - 2])
+            let bPrev3 = bareWord(tokens[idx - 3])
+            if !b.isEmpty && !prev1.isEmpty && b == bPrev2 && prev1 == bPrev3 { return false }
+        }
+        prev1 = b
+    }
+    return true
+}
+
+/// Holds one prewarmed session ready for the next rewrite, so instructions are already in the KV cache at key up.
+private final class WarmPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: LanguageModelSession?
+    private var pending: Task<Void, Never>?
+
+    func warmNow() {
+        lock.withLock {
+            pending?.cancel()
+            pending = nil
+            guard session == nil, rewriteModel.isAvailable else { return }
+            let s = LanguageModelSession(model: rewriteModel, instructions: editor)
+            s.prewarm(promptPrefix: Prompt("Dictated: "))
+            session = s
+        }
+    }
+
+    func take() -> LanguageModelSession {
+        lock.withLock {
+            pending?.cancel()
+            pending = nil
+            if let s = session {
+                session = nil
+                return s
+            }
+            return LanguageModelSession(model: rewriteModel, instructions: editor)
+        }
+    }
+
+    func scheduleRewarm() {
+        lock.withLock {
+            pending?.cancel()
+            guard session == nil, rewriteModel.isAvailable else { return }
+            pending = Task(priority: .utility) { [self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                warmNow()
+            }
+        }
+    }
+}
+
+private let warmPool = WarmPool()
+
 /// Rejects model refusals and softened/dropped swear words (unless a self-correction could have dropped one).
 private func acceptable(_ input: String, _ output: String) -> Bool {
     let lo = input.lowercased()
@@ -186,18 +337,61 @@ private final class Rewrite: @unchecked Sendable {
     private var work: Task<Void, Never>?
 
     init(_ words: String) {
+        let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sents = splitSentences(trimmed)
+        var groups: [String] = []
+        var dirty: [Bool] = []
+        for s in sents {
+            if !groups.isEmpty && startsWithCrossCorrection(s) {
+                groups[groups.count - 1] += " " + s
+                dirty[dirty.count - 1] = true
+            } else {
+                groups.append(s)
+                dirty.append(!sentenceIsClean(s))
+            }
+        }
+        if !dirty.contains(true) {
+            text = trimmed
+            finished.signal()
+            return
+        }
+        let g = groups, d = dirty
         work = Task(priority: .userInitiated) { [self] in
-            let session = LanguageModelSession(model: rewriteModel, instructions: editor)
-            let maxTok = max(48, words.count / 2 + 48)
-            let r = try? await session.respond(
-                to: "Dictated: \(words)\nEdited:",
-                options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maxTok)
-            )
-            let candidate = r?.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            lock.withLock {
-                if let c = candidate, !c.isEmpty, acceptable(words, c) { text = c }
+            var out: [String] = []
+            var failed = false
+            var i = 0
+            while i < g.count {
+                if !d[i] {
+                    out.append(g[i])
+                    i += 1
+                    continue
+                }
+                var chunk = g[i]
+                var j = i + 1
+                while j < g.count && d[j] {
+                    chunk += " " + g[j]
+                    j += 1
+                }
+                let session = warmPool.take()
+                let maxTok = max(48, chunk.count / 2 + 48)
+                let r = try? await session.respond(
+                    to: "Dictated: \(chunk)\nEdited:",
+                    options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maxTok)
+                )
+                guard !Task.isCancelled,
+                      let c = r?.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !c.isEmpty, acceptable(chunk, c) else {
+                    failed = true
+                    break
+                }
+                out.append(c)
+                i = j
+            }
+            if !failed {
+                lock.withLock { text = out.joined(separator: " ") }
             }
             finished.signal()
+            if !Task.isCancelled { warmPool.scheduleRewarm() }
         }
     }
 
@@ -209,6 +403,9 @@ private nonisolated(unsafe) var rewrite: Rewrite?
 
 /// 1 when the model can be used, 0 when Apple Intelligence is off or still downloading.
 @_cdecl("clot_rewrite_ready") public func rewriteReady() -> Int32 { rewriteModel.isAvailable ? 1 : 0 }
+
+/// Loads the rewrite session and caches its instructions before key up.
+@_cdecl("clot_rewrite_warm") public func rewriteWarm() { warmPool.warmNow() }
 
 @_cdecl("clot_rewrite_start") public func rewriteStart(_ p: UnsafePointer<UInt8>, _ n: Int) {
     rewrite?.drop()

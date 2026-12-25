@@ -36,6 +36,7 @@ extern service Mac {
 
 extern service Editor {
     fn ready() -> i32 = "clot_rewrite_ready"
+    fn warm() = "clot_rewrite_warm"
     fn start(text: [u8]) = "clot_rewrite_start"
     fn drop() = "clot_rewrite_drop"
     fn result(mut out: [u8]) -> i64 = "clot_rewrite_result"
@@ -180,16 +181,17 @@ fn rewritten(old: str, before: Option<str>, names: Vec<str>, mut deferred: Vec<i
     let body = old.trim()
     Editor.start(body)
     let buf: Vec<u8> = Vec.filled(65_536, 0u8)
-    for _ in 0..750 {
-        let e = Mac.next(20.0)
+    for _ in 0..3000 {
+        let n = Editor.result(mut buf)
+        if n != -1 {
+            if n < 0 { break }
+            let new = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
+            if !believable(body, new) { break }
+            return .Some(place(old, new, before, names))
+        }
+        let e = Mac.next(5.0)
         if e != 0 && e != EV_REWRITE { deferred.push(e) }
         if e == EV_DOWN || !Mac.undisturbed() { break }
-        let n = Editor.result(mut buf)
-        if n == -1 { continue }
-        if n < 0 { break }
-        let new = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
-        if !believable(body, new) { break }
-        return .Some(place(old, new, before, names))
     }
     Editor.drop()
     .None
@@ -285,6 +287,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let _ = Mac.is_word("warm")
     if Apple.ready() == 0 { Apple.install() }
     warm_apple()
+    if Editor.ready() == 1 { Editor.warm() }
     Mac.set_key(key_code(s.key))
     let last = ""
     let last_words = ""
@@ -399,6 +402,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             for r in rules { names.push(r.to.clone()) }
             let before = text_before(last_words)
             let t = Take.start(model, terms, Remote { url: s.remote_url.clone(), model: s.remote_model.clone() })
+            if s.cleanup == "full" && Editor.ready() == 1 { Editor.warm() }
             Mac.paste_prepare()
             // The microphone is on by now, so nothing said is lost while this appears.
             Mac.show(s.drop != "off", sound_of(s.sounds))
