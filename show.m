@@ -102,6 +102,13 @@ void clot_show_open(void) {
     [panel.contentView.layer addSublayer:clot_drop_layer()];
 }
 
+/// Layers made by hand start out at one pixel per point, soft on a Retina screen.
+static void sharpen(CALayer *l, CGFloat scale) {
+    l.contentsScale = scale;
+    if (l.mask) sharpen(l.mask, scale);
+    for (CALayer *s in l.sublayers) sharpen(s, scale);
+}
+
 /// `sound`: 0 none, 1 deep drop, 2 pin drip.
 void clot_show(bool drop_on, int32_t sound) {
     play(sound, 0);
@@ -112,6 +119,7 @@ void clot_show(bool drop_on, int32_t sound) {
     NSRect r = screen.visibleFrame;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    if (panel.contentView.layer.sublayers.firstObject.contentsScale != screen.backingScaleFactor) sharpen(panel.contentView.layer, screen.backingScaleFactor);
     shown = 0;
     clot_drop_fill(0);
     [CATransaction commit];
@@ -126,6 +134,7 @@ void clot_show(bool drop_on, int32_t sound) {
 
 /// The loudness of the last few milliseconds. Rises at once, sinks slowly.
 void clot_level(double rms) {
+    if (!panel.visible) return;
     double to = fmin(1, fmax(0, (20 * log10(rms + 1e-6) + 58) / 38));
     shown = to > shown ? shown + (to - shown) * 0.6 : shown + (to - shown) * 0.12;
     [CATransaction begin];

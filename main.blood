@@ -20,6 +20,8 @@ extern service Mac {
     fn is_word(word: [u8]) -> bool = "clot_is_word"
     fn paste_prepare() = "clot_paste_prepare"
     fn paste(text: [u8]) = "clot_paste"
+    fn swap(old: [u8], text: [u8]) -> bool = "clot_swap"
+    fn beep() = "clot_beep"
     fn open_path(path: [u8]) = "clot_open_path"
     fn settings(tag: i32) = "clot_settings"
     fn ask_key(url: [u8]) = "clot_ask_key"
@@ -32,11 +34,19 @@ extern service Mac {
     fn hide(sound: i32) = "clot_hide"
 }
 
+extern service Editor {
+    fn ready() -> i32 = "clot_rewrite_ready"
+    fn start(text: [u8]) = "clot_rewrite_start"
+    fn drop() = "clot_rewrite_drop"
+    fn result(mut out: [u8]) -> i64 = "clot_rewrite_result"
+}
+
 const EV_DOWN: i32 = 1
 const EV_UP: i32 = 2
 const EV_CANCEL: i32 = 3
 const EV_MENU: i32 = 4
 const EV_FETCHED: i32 = 5
+const EV_REWRITE: i32 = 6
 
 const PARAKEET_URL: str = "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/main/parakeet-tdt_ctc-110m-Q8_0.gguf"
 const PARAKEET_SHA: str = "7dd44c74a331d788a4e5f8b16913b3feb29ced22cf5613aad0e0f6cd30516296"
@@ -127,6 +137,31 @@ fn text_before(last: str) -> Option<str> needs { Mac } {
     .Some((std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").clone())
 }
 
+/// Is this an edit of `old`, and not an answer to it or half of it?
+fn believable(old: str, new: str) -> bool {
+    !new.is_empty() && new.len() <= old.len() * 3 / 2 + 20 && new.len() + 20 >= old.len() / 3
+}
+
+/// The edited text, or nothing when the model fails, takes over 15 seconds, or someone types, clicks or talks meanwhile.
+fn rewritten(old: str, mut deferred: Vec<i32>) -> Option<str> needs { Mac, Editor } {
+    let body = old.trim()
+    Editor.start(body)
+    let buf: Vec<u8> = Vec.filled(65_536, 0u8)
+    for _ in 0..750 {
+        let e = Mac.next(20.0)
+        if e != 0 && e != EV_REWRITE { deferred.push(e) }
+        if e == EV_DOWN || !Mac.undisturbed() { break }
+        let n = Editor.result(mut buf)
+        if n == -1 { continue }
+        if n < 0 { break }
+        let new = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
+        if !believable(body, new) { break }
+        return .Some(if old.starts_with(" ") { " $new" } else { new })
+    }
+    Editor.drop()
+    .None
+}
+
 fn read_or(path: str, other: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) ?? other.clone()
 }
@@ -183,6 +218,7 @@ fn draw_menu(s: Settings, last: str, have_parakeet: bool) needs { Mac } {
     line(24, "Fn", key_code(s.key) == 63)
     line(0, "While you talk", false)
     line(26, "Show the drop", s.drop != "off")
+    line(0, "Control-Option-R rewrites the last one, again puts it back", false)
     line(0, "Sound", false)
     line(27, "Off", sound_of(s.sounds) == 0)
     line(28, "Deep Drop", sound_of(s.sounds) == 1)
@@ -196,7 +232,7 @@ fn draw_menu(s: Settings, last: str, have_parakeet: bool) needs { Mac } {
     line(99, "Quit Clot", false)
 }
 
-fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     Mac.open()
     let home = app_folder()
     std.sys.Fs.make_dir_all(home)?
@@ -218,6 +254,8 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     Mac.set_key(key_code(s.key))
     let last = ""
     let last_words = ""
+    // The other version of the last dictation, once it has been rewritten.
+    let other = ""
     let access = Mac.access()
     Mac.icon(if access == 0 { 0 } else { 2 })
     Mac.show_open()
@@ -279,6 +317,29 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             }
             draw_menu(s, last, have)
         }
+        if ev == EV_REWRITE {
+            let fresh = other.is_empty()
+            let new: Option<str> = .None
+            if !last_words.is_empty() && Mac.undisturbed() {
+                if !fresh { new = .Some(other.clone()) } else if Editor.ready() == 1 {
+                    Mac.show(s.drop != "off", 0)
+                    Mac.level(0.05)
+                    new = rewritten(last_words, mut deferred)
+                    Mac.hide(0)
+                }
+            }
+            let done = false
+            if new is .Some(w) {
+                if w == last_words { done = true } else if Mac.swap(last_words, w) {
+                    done = true
+                    other = last_words.clone()
+                    last_words = w.clone()
+                }
+            }
+            if !done { Mac.beep() }
+            last = if !done { "Couldn't rewrite: nothing changed" } else if fresh { "Last: rewritten" } else { "Last: put back" }
+            draw_menu(s, last, have)
+        }
         if ev == EV_DOWN {
             let pressed = std.perf.now_ns()
             let rate = Mac.mic_start()
@@ -320,6 +381,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
                 if e != 0 { deferred.push(e) }
             }
             if end == EV_UP {
+                t.ending = true
                 // Let go on the last word? Its end is still on its way through the microphone.
                 while t.unfinished() && Mac.since_up() < Mac.mic_lag() {
                     std.sys.Clock.sleep(std.time.nanos(5_000_000))
@@ -336,6 +398,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
                         text = fit(text, before, names)
                         Mac.paste(text)
                         last_words = text.clone()
+                        other = ""
                         let took = Mac.since_up()
                         last = if t.model == model { "Last: ${took.to_u64()} ms after release" } else { "Last: ${took.to_u64()} ms, ${t.model} stepped in" }
                         note("$home/timing.log", "${t.model}\t${t.total / 16} ms sound\t$quiet ms quiet before release\t${first_sound / 1_000_000} ms to first sound\t${took.to_u64()} ms release to paste\t${t.runs} runs\t${gap / 1_000_000} ms longest tick\t${t.pcm.len() / 16} ms left at release\n")
@@ -416,7 +479,7 @@ fn bench(args: Vec<str>) needs { Apple, Local, Net, std.sys.Fs, std.sys.Clock, s
 
 pub fn main() -> u8 {
     let args = provide { std.sys.Host } { std.os.args() }
-    provide { std.sys.Host, Mac, Apple, Local, Net } {
+    provide { std.sys.Host, Mac, Editor, Apple, Local, Net } {
         try {
             if args.len() > 3 && args[0] == "bench" { bench(args)? } else { app()? }
             0
@@ -434,6 +497,12 @@ test "settings survive a round trip, and bad ones fall back" {
     assert back.model == "parakeet" && back.key == "fn" && back.remote_url == s.remote_url && back.cleanup == "light"
     assert Settings.parse("not json").model == "apple"
     assert Settings.parse("{\"model\": 3, \"key\": \"fn\"}").key == "fn"
+}
+
+test "a rewrite is an edit, not an answer" {
+    let said = "um send the the invoice to Mira on Tuesday no wait Wednesday"
+    assert believable(said, "Send the invoice to Mira on Wednesday.")
+    assert !believable(said, "") && !believable("What time is it?", "I can't tell the time, but you can look at the clock in your menu bar.")
 }
 
 test "replacements have the last word" {

@@ -10,7 +10,7 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 
-enum { EV_NONE, EV_DOWN, EV_UP, EV_CANCEL, EV_MENU, EV_FETCHED };
+enum { EV_NONE, EV_DOWN, EV_UP, EV_CANCEL, EV_MENU, EV_FETCHED, EV_REWRITE };
 enum { OURS = 0x636c6f74 };  // marks the keystrokes Clot sends itself
 
 static double now_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
@@ -21,6 +21,9 @@ static int64_t give(NSString *s, uint8_t *out, size_t cap) {
     memcpy(out, d.bytes, d.length);
     return (int64_t)d.length;
 }
+
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *);
 
 // MARK: events
 
@@ -58,6 +61,14 @@ static CGEventRef on_key(CGEventTapProxy p, CGEventType type, CGEventRef e, void
         return e;
     }
     if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == OURS) return e;
+    // Control-Option-R belongs to Clot, so the app in front never sees it and nothing counts as typed.
+    const CGEventFlags all = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand | kCGEventFlagMaskShift;
+    if (type == kCGEventKeyDown && CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode) == kVK_ANSI_R
+        && (CGEventGetFlags(e) & all) == (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate)) {
+        if (held) { held = false; post(EV_CANCEL); }
+        if (!CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) post(EV_REWRITE);
+        return NULL;
+    }
     if (type != kCGEventFlagsChanged) touched = true;
     if (type == kCGEventLeftMouseDown) return e;
     int key = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
@@ -231,6 +242,77 @@ void clot_paste_prepare(void) {
     saved = all; saved_at = pb.changeCount;
 }
 
+static void press(CGKeyCode key, CGEventFlags flags) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(src, key, down);
+        CGEventSetFlags(e, flags);
+        CGEventSetIntegerValueField(e, kCGEventSourceUserData, OURS);
+        CGEventPost(kCGSessionEventTap, e);
+        CFRelease(e);
+    }
+    CFRelease(src);
+}
+
+/// Selects `s` when it is right before the cursor and the app lets us. The next paste then replaces it.
+static bool select_before(NSString *s) {
+    AXUIElementRef a = AXUIElementCreateApplication(front());
+    AXUIElementSetMessagingTimeout(a, 0.3);
+    AXUIElementRef f = ax(a, kAXFocusedUIElementAttribute);
+    CFRelease(a);
+    if (!f) return false;
+    AXUIElementSetMessagingTimeout(f, 0.3);
+    bool ok = false;
+    CFIndex n = (CFIndex)s.length;
+    CFRange r, back;
+    // A terminal lets its screen be selected, but a paste lands at the prompt all the same. Only a field that can be edited counts.
+    Boolean edits = false;
+    AXUIElementIsAttributeSettable(f, kAXValueAttribute, &edits);
+    CFTypeRef sel = edits ? ax(f, kAXSelectedTextRangeAttribute) : NULL;
+    if (sel && AXValueGetValue(sel, kAXValueTypeCFRange, &r) && r.length == 0 && r.location >= n) {
+        CFRange want = CFRangeMake(r.location - n, n);
+        AXValueRef v = AXValueCreate(kAXValueTypeCFRange, &want);
+        CFTypeRef there = NULL;
+        if (!AXUIElementCopyParameterizedAttributeValue(f, kAXStringForRangeParameterizedAttribute, v, &there) && there
+            && CFGetTypeID(there) == CFStringGetTypeID() && [(__bridge NSString *)there isEqual:s]
+            && !AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, v)) {
+            CFTypeRef now = ax(f, kAXSelectedTextRangeAttribute);  // some apps say yes and do nothing
+            ok = now && AXValueGetValue(now, kAXValueTypeCFRange, &back) && back.location == want.location && back.length == n;
+            if (now) CFRelease(now);
+        }
+        if (there) CFRelease(there);
+        CFRelease(v);
+    }
+    if (sel) CFRelease(sel);
+    CFRelease(f);
+    return ok;
+}
+
+static int64_t slack;  // extra ms an app may need to get to the paste
+
+void clot_paste(const uint8_t *p, size_t n);
+
+/// Puts `p` where the last paste, `old`, is. False when that can't be done safely, and then nothing has changed.
+/// Apps that don't share their text, such as terminals, get one Delete per character instead.
+// ponytail: up to 600 characters that way. Some terminals fold a long paste into a placeholder, and more would eat into what is before it.
+bool clot_swap(const uint8_t *old, size_t old_n, const uint8_t *p, size_t n) {
+    NSString *was = str(old, old_n);
+    if (touched || front() != pasted_in) return false;
+    __block int count = 0;
+    if (!select_before(was)) {
+        [was enumerateSubstringsInRange:NSMakeRange(0, was.length) options:NSStringEnumerationByComposedCharacterSequences | NSStringEnumerationSubstringNotRequired
+                             usingBlock:^(NSString *s, NSRange a, NSRange b, BOOL *stop) { count++; }];
+        if (count > 600) return false;
+        for (int i = 0; i < count; i++) press(kVK_Delete, 0);
+    }
+    slack = count * 3;
+    clot_paste(p, n);
+    slack = 0;
+    return true;
+}
+
+void clot_beep(void) { NSBeep(); }
+
 void clot_paste(const uint8_t *p, size_t n) {
     clot_paste_prepare();  // again only if the clipboard changed while talking
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
@@ -242,16 +324,8 @@ void clot_paste(const uint8_t *p, size_t n) {
     NSInteger mine = pasted_at = pb.changeCount;
     pasted_in = front();
     touched = false;
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
-    for (int down = 1; down >= 0; down--) {
-        CGEventRef e = CGEventCreateKeyboardEvent(src, kVK_ANSI_V, down);
-        CGEventSetFlags(e, kCGEventFlagMaskCommand);
-        CGEventSetIntegerValueField(e, kCGEventSourceUserData, OURS);
-        CGEventPost(kCGSessionEventTap, e);
-        CFRelease(e);
-    }
-    CFRelease(src);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    press(kVK_ANSI_V, kCGEventFlagMaskCommand);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (400 + slack) * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (pb.changeCount != mine) return;  // something else was copied since: leave it
         [pb clearContents];
         if (saved.count) [pb writeObjects:saved];
@@ -312,6 +386,10 @@ int32_t clot_access(void) {
 
 /// Runs the app until something happens or `ms` pass (negative: no limit).
 int32_t clot_next(double ms) {
+    // Blood has no autorelease pool of its own, so what the calls since the last one left behind is freed here.
+    static void *pool;
+    if (pool) objc_autoreleasePoolPop(pool);
+    pool = objc_autoreleasePoolPush();
     NSDate *until = ms < 0 ? NSDate.distantFuture : [NSDate dateWithTimeIntervalSinceNow:ms / 1000];
     for (;;) @autoreleasepool {
         [lock lock];

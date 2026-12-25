@@ -56,6 +56,8 @@ pub struct Take {
     /// How much of `pcm` Parakeet was last given, and whether its answer still has to be looked at.
     given: u64 = 0
     looking: bool = false
+    /// The key is up: only what release asks for may still run.
+    pub ending: bool = false
     /// The remote model's words.
     early: Option<str> = .None
     /// Finished parts.
@@ -103,7 +105,7 @@ priv fn Take.give(mut t: Take) needs { Local } {
 
 /// Keeps the sentences that are finished and drops their sound, so release only has the last few seconds to do.
 priv fn Take.advance(mut t: Take) needs { Apple, Local } {
-    if t.model != .Parakeet || t.pcm.len() < AHEAD { return }
+    if t.ending || t.model != .Parakeet || t.pcm.len() < AHEAD { return }
     if t.looking {
         let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
         let n = Local.head(mut buf)
