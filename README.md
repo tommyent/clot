@@ -28,15 +28,15 @@ Pick a model from the menu bar item:
 - **Apple, on this Mac** — Apple's on-device dictation model (`Speech.framework`).
 - **Parakeet** — Local `parakeet-tdt_ctc-110m` (`Q8_0`, 135 MB download, SHA-256 verified), running on Metal through `transcribe.cpp`.
 - **Cohere Nano** — Local `cohere-transcribe-2.0-nano` (`Q8_0`, 528 MB download, SHA-256 verified), running on Metal through `transcribe.cpp`.
-- **Remote** — Any OpenAI-compatible `/v1/audio/transcriptions` endpoint (defaults to OpenAI `gpt-transcribe`). Uses HTTPS only (HTTP allowed for `localhost`), refuses redirects, and stores the API key in Keychain per server origin via **Remote API Key…**.
+- **Remote** — Any OpenAI-compatible `/v1/audio/transcriptions` endpoint (defaults to OpenAI `gpt-transcribe`). Uses HTTPS only (HTTP allowed for `localhost`), refuses redirects, and stores the API key in Keychain per server origin via **Remote API Key…**. When **Remote** is selected, your `vocabulary.txt` terms are sent in the request's `prompt` field alongside the audio.
 
 Apple Speech listens alongside local models so it can step in if a local model stalls under heavy load, and if a model fails, another available model takes over from the recorded audio.
 
 ## Cleanup
 
 - **Off, word for word** — Applies your replacements and strips line breaks and control characters so pasted text won't accidentally run commands in a terminal.
-- **Light: no ums, no stutters** *(default)* — Drops filler words (`um`, `uh`, etc.) and common stutters. With Cohere Nano, also enables the model's built-in clean transcript style.
-- **Full: also rewrites, just after the words land** — Pastes immediately, then rewrites in place using Apple's on-device language model (`FoundationModels`, requires Apple Intelligence) to clean up self-corrections, fillers, and run-on sentences while keeping your wording. Finished sentences are rewritten while you are still talking.
+- **Light: no ums, no stutters** *(default)* — Drops filler words (`um`, `uh`, etc.) and common stutters, and normalizes split compounds, mixed casing, and phonetic sound-alikes against `vocabulary.txt` for every model (including Cohere Nano). With Cohere Nano, also enables the model's built-in clean transcript style.
+- **Full: also rewrites, just after the words land** — Runs Light cleanup and pastes immediately, then rewrites in place using Apple's on-device language model (`FoundationModels`, requires Apple Intelligence, aware of `vocabulary.txt`) to clean up self-corrections, fillers, and run-on sentences while keeping your wording. Finished sentences are rewritten while you are still talking.
 - **`Control-Option-R`** — Rewrites the last dictation in place on demand; press it again to put the original back (works while nothing has been typed, clicked, or switched since the paste).
 
 ## Menu options
@@ -49,8 +49,11 @@ Apple Speech listens alongside local models so it can step in if a local model s
 
 Stored in `~/Library/Application Support/Clot/` and reloaded on every key press:
 
-- `vocabulary.txt` (**Vocabulary…**) — Names and terms to listen for, one per line (`#` starts a comment).
-- `replacements.txt` (**Replacements…**) — Whole-word, case-insensitive `from => to` replacements, longest match first (for example `dot com => .com`).
+- `vocabulary.txt` (**Vocabulary…**) — Names and terms to listen for, one per line (`#` starts a comment). Used three ways:
+  - **Runtime biasing** inside **Apple** and **Parakeet** (and sent in the `prompt` field alongside audio when using **Remote**).
+  - **Post-transcription matching** in **Light** and **Full** cleanup across every model, fixing split compounds, mixed casing, and phonetic sound-alikes. Because **Cohere Nano** does not support runtime vocabulary prompting in the speech model itself, this pass is how `vocabulary.txt` applies to Cohere Nano.
+  - **Vocabulary-aware rewrites** in **Full** cleanup and `Control-Option-R`, so Apple Intelligence preserves your terms and spelling.
+- `replacements.txt` (**Replacements…**) — Whole-word, case-insensitive `from => to` replacements, longest match first (for example `dot com => .com`). Runs last in every cleanup mode (**Off**, **Light**, and **Full**), always taking precedence — useful for exact overrides when a model (including Cohere Nano) hears an unrelated word that phonetic matching won't catch.
 - `settings.json` (**Remote Settings…**) — Model, cleanup, talk key, drop, sound, retention, and remote endpoint/model.
 
 ## Performance

@@ -168,7 +168,9 @@ for l in $direct; do
 done
 # A stable identity keeps macOS's microphone and Accessibility grants across builds.
 id=${CLOT_SIGN:-$(security find-identity -v -p codesigning | awk '/Developer ID Application/ {print $2; exit}')}
-for f in $app/Contents/MacOS/lib/*.dylib; do codesign -f -s "${id:--}" --timestamp=none -o runtime $f; done
-codesign -f -s "${id:--}" --timestamp=none -o runtime --entitlements entitlements.plist $app
+sign_opts=(--timestamp=none)
+[[ -n $id && $id != - ]] && sign_opts+=(-o runtime)
+for f in $app/Contents/MacOS/lib/*.dylib; do codesign -f -s "${id:--}" "${sign_opts[@]}" $f; done
+codesign -f -s "${id:--}" "${sign_opts[@]}" --entitlements entitlements.plist $app
 codesign --verify --strict --deep $app
 print "built $app"
