@@ -281,6 +281,16 @@ void clot_open(void) {
     app = [ClotApp new];
     NSApp.delegate = app;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // Accessory apps have no default Edit menu; without one, Cmd+V and Cmd+A do nothing in the API key prompt.
+    NSMenu *bar = [NSMenu new], *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSMenuItem *slot = [NSMenuItem new];
+    slot.submenu = edit;
+    [bar addItem:slot];
+    NSApp.mainMenu = bar;
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     menu = [NSMenu new];
     menu.autoenablesItems = NO;
