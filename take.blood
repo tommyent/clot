@@ -5,6 +5,7 @@ namespace clot
 pub extern service Apple {
     fn ready() -> i32 = "clot_apple_ready"
     fn install() = "clot_apple_install"
+    fn drop() = "clot_apple_drop"
     fn begin(vocab: [u8]) = "clot_apple_begin"
     fn feed(pcm: [f32]) = "clot_apple_feed"
     fn finish() = "clot_apple_finish"
@@ -97,7 +98,7 @@ priv fn Take.work(mut t: Take) needs { Apple, Local, Net } {
     }
     if t.model != .Remote {
         Apple.finish()
-        Apple.begin(t.vocab)
+        if !t.ending { Apple.begin(t.vocab) }
         t.fed = 0
     }
     t.ear.covered()
@@ -216,6 +217,7 @@ pub fn Take.draft(t: Take) -> Option<str> needs { Apple, Local } {
 
 /// The key came up. `.None` means the model failed; an empty string means nobody spoke.
 pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
+    t.ending = true
     // The last few milliseconds, too short for a whole frame.
     if t.pcm.len() > t.listened + 80 {
         let _ = t.ear.hear(clot.audio.loudness(t.pcm.view_of()[t.listened..t.pcm.len()]))
@@ -250,8 +252,11 @@ pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
             t.work()
             words = t.collect(8000.0)
         }
+        Apple.drop()
         let .Some(w) = words else { return .None }
         if !w.is_empty() { t.parts.push(w) }
+    } else {
+        Apple.drop()
     }
     .Some(std.text.join(t.parts, " "))
 }

@@ -100,7 +100,7 @@ double clot_ms_since_up(void) { return now_ms() - up_at; }
 
 // MARK: microphone. The audio thread only copies into a ring; Blood resamples.
 
-#define RING (1u << 22)  // about 87 s at 48 kHz, read every 20 ms
+#define RING (1u << 18)  // about 5.5 s at 48 kHz, read every 20 ms
 static float *ring;
 static _Atomic uint64_t wrote;
 static uint64_t took;

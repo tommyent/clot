@@ -821,6 +821,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     Mac.icon(2)
                 }
             } else {
+                Apple.drop()
                 if full { ahead.drop() }
                 Mac.icon(0)
             }

@@ -11,6 +11,8 @@ private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16
 private final class Take: @unchecked Sendable {
     let lock = NSLock()
     var text = "", failed = false
+    private var dropped = false
+    private var analyzer: SpeechAnalyzer?
     let finished = DispatchSemaphore(value: 0)
     let input: AsyncStream<AnalyzerInput>.Continuation
     private var work: Task<Void, Never>?
@@ -18,31 +20,69 @@ private final class Take: @unchecked Sendable {
     init(vocab: [String]) {
         let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
         self.input = input
-        work = Task(priority: .userInitiated) { [self] in
-            do {
-                let model = DictationTranscriber(locale: locale, preset: .shortDictation)
-                let analyzer = SpeechAnalyzer(modules: [model], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
-                if !vocab.isEmpty {
-                    let context = AnalysisContext()
-                    context.contextualStrings[.general] = vocab
-                    try await analyzer.setContext(context)
-                }
-                let reader = Task {
-                    for try await r in model.results {
-                        lock.withLock { text += String(r.text.characters) }
+        lock.withLock {
+            work = Task(priority: .userInitiated) { [self] in
+                var active: SpeechAnalyzer?
+                var reader: Task<Void, Error>?
+                do {
+                    try Task.checkCancellation()
+                    if lock.withLock({ dropped }) { throw CancellationError() }
+                    let model = DictationTranscriber(locale: locale, preset: .shortDictation)
+                    let a = SpeechAnalyzer(modules: [model], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
+                    active = a
+                    let alreadyDropped = lock.withLock { () -> Bool in
+                        if dropped { return true }
+                        analyzer = a
+                        return false
                     }
+                    if alreadyDropped { throw CancellationError() }
+                    if !vocab.isEmpty {
+                        let context = AnalysisContext()
+                        context.contextualStrings[.general] = vocab
+                        try await a.setContext(context)
+                    }
+                    try Task.checkCancellation()
+                    reader = Task { [weak self] in
+                        for try await r in model.results {
+                            guard let self else { break }
+                            self.lock.withLock { self.text += String(r.text.characters) }
+                        }
+                    }
+                    _ = try await a.analyzeSequence(stream)
+                    try Task.checkCancellation()
+                    if lock.withLock({ dropped }) { throw CancellationError() }
+                    try await a.finalizeAndFinishThroughEndOfInput()
+                    try await reader?.value
+                } catch {
+                    reader?.cancel()
+                    if let a = active { await a.cancelAndFinishNow() }
+                    _ = try? await reader?.value
+                    lock.withLock { failed = true }
                 }
-                _ = try await analyzer.analyzeSequence(stream)
-                try await analyzer.finalizeAndFinishThroughEndOfInput()
-                try await reader.value
-            } catch {
-                lock.withLock { failed = true }
+                lock.withLock {
+                    analyzer = nil
+                    work = nil
+                }
+                finished.signal()
             }
-            finished.signal()
         }
     }
 
-    func drop() { input.finish(); work?.cancel() }
+    func drop() {
+        input.finish()
+        let (w, a) = lock.withLock { () -> (Task<Void, Never>?, SpeechAnalyzer?) in
+            dropped = true
+            let w = work
+            work = nil
+            let a = analyzer
+            analyzer = nil
+            return (w, a)
+        }
+        w?.cancel()
+        if let a {
+            Task(priority: .utility) { await a.cancelAndFinishNow() }
+        }
+    }
 }
 
 // Main thread only.
@@ -74,6 +114,13 @@ private func buffer(_ n: Int, _ fill: (UnsafeMutablePointer<Int16>) -> Void) -> 
         let model = DictationTranscriber(locale: locale, preset: .shortDictation)
         try? await AssetInventory.assetInstallationRequest(supporting: [model])?.downloadAndInstall()
     }
+}
+
+@_cdecl("clot_apple_drop") public func appleDrop() {
+    live?.drop()
+    live = nil
+    done?.drop()
+    done = nil
 }
 
 @_cdecl("clot_apple_begin") public func appleBegin(_ vocab: UnsafePointer<UInt8>?, _ n: Int) {
