@@ -338,7 +338,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
                         last_words = text.clone()
                         let took = Mac.since_up()
                         last = if t.model == model { "Last: ${took.to_u64()} ms after release" } else { "Last: ${took.to_u64()} ms, ${t.model} stepped in" }
-                        note("$home/timing.log", "${t.model}\t${t.pcm.len() / 16} ms sound\t$quiet ms quiet before release\t${first_sound / 1_000_000} ms to first sound\t${took.to_u64()} ms release to paste\t${t.runs} runs\t${gap / 1_000_000} ms longest tick\n")
+                        note("$home/timing.log", "${t.model}\t${t.total / 16} ms sound\t$quiet ms quiet before release\t${first_sound / 1_000_000} ms to first sound\t${took.to_u64()} ms release to paste\t${t.runs} runs\t${gap / 1_000_000} ms longest tick\t${t.pcm.len() / 16} ms left at release\n")
                     }
                     Mac.icon(0)
                 } else {

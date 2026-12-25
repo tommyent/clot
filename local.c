@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static struct transcribe_session *session;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -16,6 +17,7 @@ static char *vocab;        // one term per line
 static uint64_t wanted, finished;
 static bool busy;
 static char *text;         // the answer to `finished`; NULL when the model failed
+static size_t head_n, head_cut;  // bytes of `text` that are finished sentences, and the samples they took; 0 for none
 
 static void quiet(transcribe_log_level level, const char *msg, void *u) { (void)level; (void)msg; (void)u; }
 
@@ -29,7 +31,48 @@ static void shut(void) {
     pthread_mutex_unlock(&lock);
 }
 
-static char *run(const float *sound, size_t n, char *words) {
+/// "Dr." and "p.m." end with a full stop, but not a sentence.
+static bool abbreviation(const char *w, size_t n) {
+    static const char *const known[] = {"Dr.", "Mr.", "Mrs.", "Ms.", "St.", "Prof.", "Jr.", "Sr.", "vs.", "etc.", "No.", "Inc.", "Ltd.", "Co.", "approx."};
+    if (w[n - 1] != '.') return false;
+    if (n <= 2 || memchr(w, '.', n - 1)) return true;
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+        if (strcasecmp(w, known[i]) == 0) return true;
+    return false;
+}
+
+/// The last sentence end with at least a second of talk after it: more sound won't change what comes before.
+/// The cut goes in the quietest spot between the two sentences.
+static void find_head(const char *full, const float *sound, size_t n, size_t *bytes, size_t *cut) {
+    size_t at = 0;
+    int64_t len_ms = (int64_t)n / 16;
+    struct transcribe_word w, next;
+    transcribe_word_init(&w);
+    transcribe_word_init(&next);
+    int count = transcribe_n_words(session);
+    for (int i = 0; i + 1 < count; i++) {
+        if (transcribe_get_word(session, i, &w) != TRANSCRIBE_OK || !w.text) return;
+        const char *word = w.text + strspn(w.text, " ");
+        size_t k = strlen(word);
+        const char *hit = strstr(full + at, word);
+        if (!k || !hit) return;
+        at = (size_t)(hit - full) + k;
+        if (!strchr(".?!", word[k - 1]) || (full[at] && full[at] != ' ') || abbreviation(word, k)) continue;
+        if (transcribe_get_word(session, i + 1, &next) != TRANSCRIBE_OK || next.t0_ms > len_ms - 1000) return;
+        int64_t from = (w.t1_ms - 120) * 16, to = next.t0_ms * 16, best = -1;
+        if (from < w.t0_ms * 16) from = w.t0_ms * 16;
+        if (from < 0) from = 0;
+        double least = 0;
+        for (int64_t s = from; s + 960 <= to && s + 960 <= (int64_t)n; s += 160) {
+            double sum = 0;
+            for (int j = 0; j < 960; j++) sum += sound[s + j] * sound[s + j];
+            if (best < 0 || sum < least) { least = sum; best = s + 480; }
+        }
+        if (best > 0) { *bytes = at; *cut = (size_t)best; }
+    }
+}
+
+static char *run(const float *sound, size_t n, char *words, size_t *bytes, size_t *cut) {
     const char *terms[512];
     int count = 0;
     for (char *w = strtok(words, "\n"); w && count < 512; w = strtok(NULL, "\n")) terms[count++] = w;
@@ -39,6 +82,7 @@ static char *run(const float *sound, size_t n, char *words) {
     p.n_vocabulary = count;
     if (transcribe_run(session, sound, (int)n, &p) != TRANSCRIBE_OK) return NULL;
     const char *t = transcribe_full_text(session);
+    if (t) find_head(t, sound, n, bytes, cut);
     return strdup(t ? t : "");
 }
 
@@ -57,15 +101,18 @@ static void *work(void *u) {
         vocab = NULL;
         busy = session != NULL;
         char *t = NULL;
+        size_t bytes = 0, cut = 0;
         if (busy) {
             pthread_mutex_unlock(&lock);
-            t = run(sound, n, words);
+            t = run(sound, n, words, &bytes, &cut);
             pthread_mutex_lock(&lock);
         }
         free(sound);
         free(words);
         free(text);
         text = t;
+        head_n = bytes;
+        head_cut = cut;
         finished = id;
         busy = false;
         pthread_cond_broadcast(&moved);
@@ -109,6 +156,22 @@ void clot_local_start(const float *sound, size_t n, const uint8_t *terms, size_t
     pthread_cond_broadcast(&moved);
     pthread_mutex_unlock(&lock);
 }
+
+/// The finished sentences of the clip last started, taken out of its text. Their length, 0 for none, -1 when not ready.
+/// `clot_local_cut` then says how many samples they covered.
+int64_t clot_local_head(uint8_t *out, size_t cap) {
+    pthread_mutex_lock(&lock);
+    int64_t r = finished != wanted ? -1 : 0;
+    if (r == 0 && text && head_n && head_n <= cap) {
+        r = (int64_t)head_n;
+        memcpy(out, text, head_n);
+        memmove(text, text + head_n, strlen(text) - head_n + 1);
+        head_n = 0;
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+uint64_t clot_local_cut(void) { return head_cut; }
 
 /// Waits up to `ms` for the clip last started. The text's length, -1 when it is not ready yet, -2 when the model failed.
 int64_t clot_local_result(double ms, uint8_t *out, size_t cap) {

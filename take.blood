@@ -16,6 +16,8 @@ pub extern service Local {
     fn open(path: std.ffi.CStr) -> i32 = "clot_local_open"
     fn start(pcm: [f32], vocab: [u8]) = "clot_local_start"
     fn result(ms: f64, mut out: [u8]) -> i64 = "clot_local_result"
+    fn head(mut out: [u8]) -> i64 = "clot_local_head"
+    fn cut() -> u64 = "clot_local_cut"
 }
 
 pub extern service Net {
@@ -33,6 +35,10 @@ const SENTENCE: u64 = 6 * clot.audio.RATE
 const PART: u64 = 20 * clot.audio.RATE
 const PART_PAUSE: u64 = 15
 const REPLY: u64 = 65_536
+/// Talk without a pause would leave everything to do at release, so past `AHEAD` Parakeet also runs every `STEP`,
+/// less often as a sentence drags on, and finished sentences are kept as it goes.
+const AHEAD: u64 = 5 * clot.audio.RATE
+const STEP: u64 = 2 * clot.audio.RATE
 /// Milliseconds Parakeet may take after release before Apple's words will do as well. It needs the graphics chip and
 /// a free core, so a Mac that is busy building can hold it up for seconds; Apple's model hardly notices.
 const PATIENCE: f64 = 200.0
@@ -47,10 +53,15 @@ pub struct Take {
     /// How much of `pcm` the ear has listened to, and Apple has been fed.
     listened: u64 = 0
     fed: u64 = 0
+    /// How much of `pcm` Parakeet was last given, and whether its answer still has to be looked at.
+    given: u64 = 0
+    looking: bool = false
     /// The remote model's words.
     early: Option<str> = .None
     /// Finished parts.
     parts: Vec<str> = []
+    /// All the sound so far, finished parts included.
+    total: u64 = 0
     /// How many times the model ran, for the bench.
     runs: u64 = 0
 }
@@ -73,7 +84,7 @@ priv fn Take.work(mut t: Take) needs { Apple, Local, Net } {
     t.runs += 1
     match t.model {
         .Apple => {}
-        .Parakeet => Local.start(t.pcm, t.vocab)
+        .Parakeet => t.give()
         .Remote => t.early = ask(t.remote, t.vocab, t.pcm)
     }
     if t.model != .Remote {
@@ -82,6 +93,39 @@ priv fn Take.work(mut t: Take) needs { Apple, Local, Net } {
         t.fed = 0
     }
     t.ear.covered()
+}
+
+priv fn Take.give(mut t: Take) needs { Local } {
+    Local.start(t.pcm, t.vocab)
+    t.given = t.pcm.len()
+    t.looking = true
+}
+
+/// Keeps the sentences that are finished and drops their sound, so release only has the last few seconds to do.
+priv fn Take.advance(mut t: Take) needs { Apple, Local } {
+    if t.model != .Parakeet || t.pcm.len() < AHEAD { return }
+    if t.looking {
+        let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
+        let n = Local.head(mut buf)
+        if n < 0 { return }
+        t.looking = false
+        let words = reply(n, buf) ?? ""
+        if !words.is_empty() {
+            let cut = std.num.min(Local.cut(), t.listened)
+            t.parts.push(move words)
+            t.pcm = t.pcm.slice(cut, t.pcm.len())
+            t.listened -= cut
+            t.given -= std.num.min(cut, t.given)
+            // Apple's open take has heard those sentences too.
+            Apple.begin(t.vocab)
+            t.fed = 0
+            t.feed_apple()
+        }
+    }
+    if t.ear.fresh && t.pcm.len() >= AHEAD && t.pcm.len() >= t.given + std.num.max(STEP, t.given / 2) {
+        t.runs += 1
+        t.give()
+    }
 }
 
 /// The words for the current part, waiting up to `ms` for them.
@@ -116,6 +160,7 @@ priv fn Take.feed_apple(mut t: Take) needs { Apple } {
 /// Takes new sound and works during pauses. Call it every 20 ms or so while the key is down.
 pub fn Take.hear(mut t: Take, sound: [f32]) needs { Apple, Local, Net } {
     for x in sound { t.pcm.push(x) }
+    t.total += sound.len()
     let pause = false
     while t.listened + clot.audio.FRAME <= t.pcm.len() {
         let level = clot.audio.loudness(t.pcm.view_of()[t.listened..t.listened + clot.audio.FRAME])
@@ -126,6 +171,7 @@ pub fn Take.hear(mut t: Take, sound: [f32]) needs { Apple, Local, Net } {
     t.feed_apple()
     // A remote model is paid by the minute, so it only runs at release.
     if pause && t.model != .Remote { t.work() }
+    t.advance()
     if t.pcm.len() > SENTENCE && t.ear.heard && !t.ear.fresh && t.ear.quiet >= PART_PAUSE { t.maybe_close() }
 }
 
@@ -137,6 +183,8 @@ priv fn Take.maybe_close(mut t: Take) needs { Apple, Local } {
     t.pcm.clear()
     t.listened = 0
     t.fed = 0
+    t.given = 0
+    t.looking = false
     t.early = .None
     t.ear.heard = false
     // The open take may have heard the part that just closed.
