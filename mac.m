@@ -41,7 +41,7 @@ static void post(int kind) {
 // MARK: push-to-talk key
 
 static _Atomic int ptt_key = kVK_RightCommand;
-static bool held;
+static _Atomic bool held;
 static _Atomic bool touched = true;  // typed or clicked since the last paste
 static CFMachPortRef tap;
 
@@ -276,9 +276,15 @@ static bool select_before(NSString *s) {
         if (!AXUIElementCopyParameterizedAttributeValue(f, kAXStringForRangeParameterizedAttribute, v, &there) && there
             && CFGetTypeID(there) == CFStringGetTypeID() && [(__bridge NSString *)there isEqual:s]
             && !AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, v)) {
-            CFTypeRef now = ax(f, kAXSelectedTextRangeAttribute);  // some apps say yes and do nothing
-            ok = now && AXValueGetValue(now, kAXValueTypeCFRange, &back) && back.location == want.location && back.length == n;
-            if (now) CFRelease(now);
+            // Some apps say yes and do nothing, web pages say yes and do it a moment later.
+            // Not while the talk key is down: the microphone is waiting for this to end.
+            for (int i = 0; i < 15 && !ok && !touched && !held; i++) {
+                if (i) usleep(20000);
+                CFTypeRef now = ax(f, kAXSelectedTextRangeAttribute);
+                ok = now && AXValueGetValue(now, kAXValueTypeCFRange, &back) && back.location == want.location && back.length == n;
+                if (now) CFRelease(now);
+            }
+            if (!ok && !touched) AXUIElementSetAttributeValue(f, kAXSelectedTextRangeAttribute, sel);  // back to where the cursor was
         }
         if (there) CFRelease(there);
         CFRelease(v);
@@ -292,14 +298,23 @@ static int64_t slack;  // extra ms an app may need to get to the paste
 
 void clot_paste(const uint8_t *p, size_t n);
 
+/// Terminals can't select what is at the prompt, but they are quick with keys.
+static bool in_terminal(void) {
+    return [@[@"com.superlogical.rex", @"com.apple.Terminal", @"com.mitchellh.ghostty", @"dev.herdr.app", @"com.googlecode.iterm2",
+              @"net.kovidgoyal.kitty", @"com.github.wez.wezterm", @"org.alacritty", @"dev.warp.Warp-Stable"]
+        containsObject:NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @""];
+}
+
 /// Puts `p` where the last paste, `old`, is. False when that can't be done safely, and then nothing has changed.
-/// Apps that don't share their text, such as terminals, get one Delete per character instead.
+/// Terminals get one Delete per character. Nothing else does: in a slow web page the keys were still arriving while
+/// the next words landed, and with the old words already selected the first one took them and the rest ate the text before.
 // ponytail: up to 600 characters that way. Some terminals fold a long paste into a placeholder, and more would eat into what is before it.
 bool clot_swap(const uint8_t *old, size_t old_n, const uint8_t *p, size_t n) {
     NSString *was = str(old, old_n);
     if (touched || front() != pasted_in) return false;
     __block int count = 0;
     if (!select_before(was)) {
+        if (touched || held || !in_terminal()) return false;
         [was enumerateSubstringsInRange:NSMakeRange(0, was.length) options:NSStringEnumerationByComposedCharacterSequences | NSStringEnumerationSubstringNotRequired
                              usingBlock:^(NSString *s, NSRange a, NSRange b, BOOL *stop) { count++; }];
         if (count > 600) return false;

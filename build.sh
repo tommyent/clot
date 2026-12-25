@@ -44,7 +44,7 @@ blood build --release -o build/clot
 app=build/Clot.app
 mkdir -p $app/Contents/MacOS/lib $app/Contents/Resources
 cp Info.plist $app/Contents/
-rm -f $app/Contents/Resources/*.wav
+rm -f $app/Contents/Resources/*.wav(N)
 cp sounds/*.wav $app/Contents/Resources/
 set=build/icon.iconset
 mkdir -p $set
