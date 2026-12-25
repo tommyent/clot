@@ -343,7 +343,7 @@ private final class WarmPool: @unchecked Sendable {
 
     private func currentInstructionsLocked() -> String {
         if vocabLine.isEmpty { return editor }
-        return editor + "\nKnown names and terms (prefer these exact spellings if a word or phrase sounds like a phonetic mishearing of one in context): " + vocabLine
+        return editor + "\nKnown names and terms (prefer these exact spellings if a word or phrase sounds like a phonetic mishearing of one in context; leave words that are already right, such as Mac, alone): " + vocabLine
     }
 
     func setVocab(_ terms: [String]) {
