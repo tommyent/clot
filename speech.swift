@@ -282,6 +282,20 @@ private func startsWithCrossCorrection(_ sentence: String) -> Bool {
     return false
 }
 
+private func buildVocabLine(_ raw: [String]) -> String {
+    var out: [String] = []
+    for item in raw {
+        let t = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 3, !t.contains("@"), !t.contains("/") else { continue }
+        let hasUpper = t.contains { $0.isUppercase }
+        let hasSpace = t.contains(" ")
+        guard hasUpper || hasSpace else { continue }
+        out.append(t)
+        if out.count >= 80 { break }
+    }
+    return out.joined(separator: ", ")
+}
+
 /// Conservative check: true only when a sentence is already properly capitalized, punctuated,
 /// reasonably short, and free of fillers, stutters, self-corrections, or misplaced question marks.
 private func sentenceIsClean(_ s: String) -> Bool {
@@ -325,6 +339,22 @@ private final class WarmPool: @unchecked Sendable {
     private var session: LanguageModelSession?
     private var warmed = ContinuousClock.now
     private var pending: Task<Void, Never>?
+    private var vocabLine = ""
+
+    private func currentInstructionsLocked() -> String {
+        if vocabLine.isEmpty { return editor }
+        return editor + "\nKnown names and terms (prefer these exact spellings if a word or phrase sounds like a phonetic mishearing of one in context): " + vocabLine
+    }
+
+    func setVocab(_ terms: [String]) {
+        let line = buildVocabLine(terms)
+        lock.withLock {
+            if line != vocabLine {
+                vocabLine = line
+                session = nil
+            }
+        }
+    }
 
     func warmNow() {
         lock.withLock {
@@ -333,7 +363,7 @@ private final class WarmPool: @unchecked Sendable {
             // macOS lets go of a prepared session after a while: 25 s later it took twice as long. So prepare it again.
             if session != nil && ContinuousClock.now - warmed < .seconds(5) { return }
             guard rewriteModel.isAvailable else { return }
-            let s = session ?? LanguageModelSession(model: rewriteModel, instructions: editor)
+            let s = session ?? LanguageModelSession(model: rewriteModel, instructions: currentInstructionsLocked())
             s.prewarm(promptPrefix: Prompt("Dictated: "))
             session = s
             warmed = .now
@@ -348,7 +378,7 @@ private final class WarmPool: @unchecked Sendable {
                 session = nil
                 return s
             }
-            return LanguageModelSession(model: rewriteModel, instructions: editor)
+            return LanguageModelSession(model: rewriteModel, instructions: currentInstructionsLocked())
         }
     }
 
@@ -454,6 +484,15 @@ private nonisolated(unsafe) var rewrite: Rewrite?
 
 /// 1 when the model can be used, 0 when Apple Intelligence is off or still downloading.
 @_cdecl("clot_rewrite_ready") public func rewriteReady() -> Int32 { rewriteModel.isAvailable ? 1 : 0 }
+
+/// Sets the vocabulary terms available to the rewrite model (newline-separated).
+@_cdecl("clot_rewrite_vocab") public func rewriteVocab(_ p: UnsafePointer<UInt8>?, _ n: Int) {
+    guard let p, n > 0 else { warmPool.setVocab([]); return }
+    let terms = String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self)
+        .split(separator: "\n")
+        .map(String.init)
+    warmPool.setVocab(terms)
+}
 
 /// Loads the rewrite session and caches its instructions before key up.
 @_cdecl("clot_rewrite_warm") public func rewriteWarm() { warmPool.warmNow() }

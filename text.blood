@@ -218,6 +218,512 @@ pub fn tidy(s: str) -> str {
     if changed { std.text.join(kept, " ") } else { s.trim() }
 }
 
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_ascii_alpha(b: u8) -> bool { is_ascii_upper(b) || is_ascii_lower(b) }
+priv fn is_vowel(b: u8) -> bool { b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' }
+priv fn is_soft(b: u8) -> bool { b == 'e' || b == 'i' || b == 'y' }
+
+priv fn ascii_letters(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push_byte(std.text.ascii_lower(b)) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn replace_bytes(s: str, from: str, to: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if i + from.len() <= s.len() && s[i..i + from.len()] == from {
+            out.push_str(to)
+            i += from.len()
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Evens out interchangeable English name spellings: ph->f, chr->kr, ck->k, soft/hard c, ae->e,
+/// final ey/ie/ee->i, y->i, silent h, and doubled letters.
+priv fn folded_spelling(letters: str) -> str {
+    let s = replace_bytes(letters, "ph", "f")
+    s = replace_bytes(s, "chr", "kr")
+    s = replace_bytes(s, "ck", "k")
+    if s.starts_with("ai") {
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        b.push_byte('a')
+        b.push_str(s[2..s.len()])
+        s = b.to_str() ?? s
+    }
+    let cfix = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 'c' {
+            let next = if i + 1 < s.len() { s.byte(i + 1) } else { 0u8 }
+            if next == 'h' { cfix.push_byte('c') }
+            else if is_soft(next) { cfix.push_byte('s') }
+            else { cfix.push_byte('k') }
+        } else {
+            cfix.push_byte(c)
+        }
+    }
+    s = replace_bytes(cfix.to_str() ?? "", "ae", "e")
+    if s.len() > 3 && (s.ends_with("ey") || s.ends_with("ie") || s.ends_with("ee")) {
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        b.push_str(s[0..s.len() - 2])
+        b.push_byte('i')
+        s = b.to_str() ?? s
+    }
+    let kept = std.bytes.Bytes.with_capacity(s.len())
+    let last: u8 = 0
+    for i in 0..s.len() {
+        let c = if s.byte(i) == 'y' { 'i' } else { s.byte(i) }
+        if c == 'h' && i > 0 {
+            let prev = if s.byte(i - 1) == 'y' { 'i' } else { s.byte(i - 1) }
+            let next = if i + 1 < s.len() { if s.byte(i + 1) == 'y' { 'i' } else { s.byte(i + 1) } } else { 0u8 }
+            if is_vowel(prev) && !is_vowel(next) { continue }
+            if prev == 'g' || prev == 'k' || prev == 'r' || prev == 'd' || prev == 'b' || prev == 'j' || prev == 'w' { continue }
+        }
+        if c == last { continue }
+        kept.push_byte(c)
+        last = c
+    }
+    kept.to_str() ?? ""
+}
+
+priv fn vowel_sound(g: str) -> str {
+    if g.is_empty() { return "" }
+    let two = if g.len() >= 2 { g[0..2] } else { g }
+    if two == "oi" || two == "oy" { return "oi" }
+    if two == "ou" || two == "ow" { return "ou" }
+    if two == "ai" || two == "ay" || two == "ae" || two == "aa" { return "a" }
+    if two == "ee" || two == "ea" || two == "ei" || two == "ey" || two == "eo" { return "e" }
+    if two == "ia" || two == "ya" || two == "ie" || two == "yi" || two == "io" || two == "yo" { return "i" }
+    if two == "oa" || two == "oe" || two == "au" || two == "aw" { return "o" }
+    if two == "ue" || two == "oo" || two == "ui" { return "u" }
+    let c = g.byte(0)
+    if c == 'a' { "a" } else if c == 'e' { "e" } else if c == 'i' || c == 'y' { "i" } else if c == 'o' { "o" } else if c == 'u' { "u" } else { "" }
+}
+
+/// Metaphone-style consonant skeleton (voicing kept, chr->kr, y vowel after index 0).
+priv fn sound_consonants(letters: str) -> str {
+    let w: Vec<u8> = []
+    let start: u64 = 0
+    if letters.starts_with("kn") || letters.starts_with("gn") || letters.starts_with("pn") { w.push('n'); start = 2 }
+    else if letters.starts_with("ae") { w.push('e'); start = 2 }
+    else if letters.starts_with("wr") { w.push('r'); start = 2 }
+    else if letters.starts_with("wh") { w.push('w'); start = 2 }
+    else if letters.starts_with("x") { w.push('s'); start = 1 }
+    for i in start..letters.len() {
+        let c = letters.byte(i)
+        if !is_ascii_lower(c) { continue }
+        if !w.is_empty() && w[w.len() - 1] == c && c != 'c' { continue }
+        w.push(c)
+    }
+    let out = std.bytes.Bytes.with_capacity(w.len())
+    let last: u8 = 0
+    for i in 0..w.len() {
+        let c = w[i]
+        let prev = if i > 0 { w[i - 1] } else { 0u8 }
+        let next = if i + 1 < w.len() { w[i + 1] } else { 0u8 }
+        let next2 = if i + 2 < w.len() { w[i + 2] } else { 0u8 }
+        if is_vowel(c) || (c == 'y' && i > 0) {
+            if i == 0 && c != last { out.push_byte(c); last = c }
+            continue
+        }
+        let emit: u8 = 0
+        let emit2: u8 = 0
+        if c == 'b' {
+            if !(prev == 'm' && i + 1 == w.len()) { emit = 'b' }
+        } else if c == 'c' {
+            if next == 'h' { emit = if prev == 's' || next2 == 'r' { 'k' } else { 'x' } }
+            else if next == 'i' && next2 == 'a' { emit = 'x' }
+            else if is_soft(next) { if prev != 's' { emit = 's' } }
+            else { emit = 'k' }
+        } else if c == 'd' {
+            emit = if next == 'g' && is_soft(next2) { 'j' } else { 'd' }
+        } else if c == 'g' {
+            if next == 'h' && !(i + 2 >= w.len() || is_vowel(next2) || next2 == 'y') { continue }
+            if next == 'n' && i + 2 == w.len() { continue }
+            if prev == 'd' && is_soft(next) { continue }
+            emit = if is_soft(next) { 'j' } else { 'g' }
+        } else if c == 'h' {
+            if prev == 'c' || prev == 's' || prev == 'p' || prev == 'g' || prev == 't' { continue }
+            if i > 0 && !(is_vowel(next) || next == 'y') { continue }
+            emit = 'h'
+        } else if c == 'k' {
+            if prev != 'c' { emit = 'k' }
+        } else if c == 'p' {
+            emit = if next == 'h' { 'f' } else { 'p' }
+        } else if c == 'q' {
+            emit = 'k'
+        } else if c == 's' {
+            emit = if next == 'h' || (next == 'i' && (next2 == 'o' || next2 == 'a')) { 'x' } else { 's' }
+        } else if c == 't' {
+            if next == 'i' && (next2 == 'o' || next2 == 'a') { emit = 'x' }
+            else if next == 'h' { emit = '0' }
+            else if !(next == 'c' && next2 == 'h') { emit = 't' }
+        } else if c == 'w' {
+            if is_vowel(next) || next == 'y' { emit = 'w' }
+        } else if c == 'x' {
+            emit = 'k'; emit2 = 's'
+        } else if c == 'y' {
+            if is_vowel(next) || next == 'y' { emit = 'y' }
+        } else if c == 'z' {
+            emit = 's'
+        } else {
+            emit = c
+        }
+        if emit != 0 && emit != last { out.push_byte(emit); last = emit }
+        if emit2 != 0 && emit2 != last { out.push_byte(emit2); last = emit2 }
+    }
+    out.to_str() ?? ""
+}
+
+priv struct SoundKey {
+    cons: str
+    first_vowel: str
+    ends_vowel: bool
+    syllables: u64
+}
+
+priv fn make_sound_key(letters: str) -> SoundKey {
+    let w = std.bytes.Bytes.with_capacity(letters.len())
+    for i in 0..letters.len() {
+        let c = letters.byte(i)
+        if is_ascii_lower(c) { w.push_byte(c) }
+    }
+    let ws = w.to_str() ?? ""
+    let start: u64 = 0
+    while start < ws.len() && !(is_vowel(ws.byte(start)) || (ws.byte(start) == 'y' && start > 0)) { start += 1 }
+    let end = start
+    while end < ws.len() && (is_vowel(ws.byte(end)) || (ws.byte(end) == 'y' && end > 0)) { end += 1 }
+    let fv = vowel_sound(ws[start..end])
+    let tlen = ws.len()
+    if tlen > 2 && ws.byte(tlen - 1) == 'h' && is_vowel(ws.byte(tlen - 2)) { tlen -= 1 }
+    let ev = if tlen == 0 { false } else {
+        let lc = ws.byte(tlen - 1)
+        lc == 'a' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y' || (lc == 'e' && tlen > 1 && is_vowel(ws.byte(tlen - 2)))
+    }
+    let groups: u64 = 0
+    let in_group = false
+    for i in 0..tlen {
+        let v = is_vowel(ws.byte(i)) || (ws.byte(i) == 'y' && i > 0)
+        if v && !in_group { groups += 1 }
+        in_group = v
+    }
+    if tlen > 2 && ws.byte(tlen - 1) == 'e' && !is_vowel(ws.byte(tlen - 2)) && groups > 1 { groups -= 1 }
+    SoundKey { cons: sound_consonants(ws), first_vowel: fv, ends_vowel: ev, syllables: groups }
+}
+
+priv fn sound_key_eq(a: SoundKey, b: SoundKey) -> bool {
+    a.cons == b.cons && a.first_vowel == b.first_vowel && a.ends_vowel == b.ends_vowel && a.syllables == b.syllables
+}
+
+/// Damerau-Levenshtein edit distance, or `limit + 1` if it exceeds `limit`.
+priv fn edit_dist(a: str, b: str, limit: u64) -> u64 {
+    let al = a.len()
+    let bl = b.len()
+    let diff = if al > bl { al - bl } else { bl - al }
+    if diff > limit { return limit + 1 }
+    let stride = bl + 1
+    let d: Vec<u64> = Vec.filled((al + 1) * stride, 0u64)
+    for i in 0..=al { d[i * stride] = i }
+    for j in 0..=bl { d[j] = j }
+    for i in 1..=al {
+        for j in 1..=bl {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = d[(i - 1) * stride + j] + 1
+            let ins = d[i * stride + (j - 1)] + 1
+            let sub = d[(i - 1) * stride + (j - 1)] + cost
+            let best = std.num.min(std.num.min(del, ins), sub)
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) {
+                best = std.num.min(best, d[(i - 2) * stride + (j - 2)] + 1)
+            }
+            d[i * stride + j] = best
+        }
+    }
+    d[al * stride + bl]
+}
+
+priv struct VocabTerm {
+    raw: str
+    letters: str
+    folded: str
+    key: SoundKey
+    has_inner_cap: bool
+    is_cap_name: bool
+    is_compound: bool
+    is_multi: bool
+}
+
+priv fn is_joiner(b: u8) -> bool {
+    b == '/' || b == '\\' || b == '@' || b == '_' || b == '.' || b == ':' || b == '#' || b == '=' || b == '~' || b == '*' || b == '&' || b == '+' || b == '<' || b == '>'
+}
+
+priv fn parse_vocab_terms(names: Vec<str>) -> Vec<VocabTerm> {
+    let out: Vec<VocabTerm> = []
+    for raw in names {
+        let t = raw.trim()
+        if t.len() < 2 { continue }
+        let bad = false
+        let has_space = false
+        let has_lower = false
+        let has_inner_cap = false
+        let all_alpha = true
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b == '@' || b == '/' || b == '\\' { bad = true; break }
+            if b == ' ' { has_space = true; all_alpha = false; continue }
+            if is_ascii_lower(b) { has_lower = true }
+            else if is_ascii_upper(b) { if i > 0 { has_inner_cap = true } }
+            else { all_alpha = false }
+        }
+        if bad { continue }
+        let lets = ascii_letters(t)
+        if lets.len() < 2 { continue }
+        let is_cap_name = !has_space && all_alpha && lets.len() >= 3 && is_ascii_upper(t.byte(0)) && has_lower
+        let inner = !has_space && has_inner_cap && has_lower && lets.len() >= 4
+        let is_compound = inner || (is_cap_name && lets.len() >= 7) || (has_space && lets.len() >= 4)
+        out.push(VocabTerm {
+            raw: t.clone(),
+            letters: lets.clone(),
+            folded: folded_spelling(lets),
+            key: make_sound_key(lets),
+            has_inner_cap: inner,
+            is_cap_name,
+            is_compound,
+            is_multi: has_space,
+        })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct WordSpan {
+    start: u64
+    end: u64
+    stem_end: u64
+    locked: bool
+}
+
+priv fn is_locked(s: str, start: u64, end: u64) -> bool {
+    if start > 0 && is_joiner(s.byte(start - 1)) { return true }
+    if end < s.len() && is_joiner(s.byte(end)) && end + 1 < s.len() && !is_space(s.byte(end + 1)) { return true }
+    false
+}
+
+priv fn starts_sentence_at(s: str, idx: u64) -> bool {
+    let i = idx
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if b == ' ' || b == 9 || b == '"' || b == '\'' || b == '(' { continue }
+        if b == '.' || b == '!' || b == '?' || b == ':' || b == 10 || b == 13 { return true }
+        return false
+    }
+    true
+}
+
+priv fn scan_words(s: str) -> Vec<WordSpan> {
+    let out: Vec<WordSpan> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) { i += 1; continue }
+        let start = i
+        while i < s.len() {
+            let b = s.byte(i)
+            if std.text.is_ascii_alnum(b) || b == '\'' { i += 1; continue }
+            if b == 0xe2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0x99 { i += 3; continue }
+            break
+        }
+        let end = i
+        while end > start && s.byte(end - 1) == '\'' { end -= 1 }
+        if !is_ascii_alpha(s.byte(start)) { continue }
+        let stem_end = end
+        if end >= start + 2 && s[end - 2..end] == "'s" { stem_end = end - 2 }
+        else if end >= start + 4 && s[end - 4..end] == "\u{2019}s" { stem_end = end - 4 }
+        let has_inner_apos = for k in start..stem_end {
+            if s.byte(k) == '\'' || (s.byte(k) == 0xe2 && k + 2 < stem_end && s.byte(k + 1) == 0x80 && s.byte(k + 2) == 0x99) {
+                break true
+            }
+        } else { false }
+        if has_inner_apos { continue }
+        out.push(WordSpan { start, end, stem_end, locked: is_locked(s, start, end) })
+    }
+    out
+}
+
+priv fn is_listed_term(lets: str, terms: Vec<VocabTerm>) -> bool {
+    for t in terms {
+        if !t.is_multi && t.letters == lets { return true }
+    }
+    false
+}
+
+/// Normalizes split compounds, mixed-case terms, and mid-sentence phonetic sound-alikes
+/// against `vocabulary.txt`, for every speech model (including ones that ignore runtime vocab).
+pub fn apply_vocab(s: str, names: Vec<str>) -> str {
+    if s.is_empty() || names.is_empty() { return s.clone() }
+    let terms = parse_vocab_terms(names)
+    if terms.is_empty() { return s.clone() }
+    let spans = scan_words(s)
+    if spans.is_empty() { return s.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let copied: u64 = 0
+    let idx: u64 = 0
+    while idx < spans.len() {
+        let best_raw = ""
+        let best_span: u64 = 0
+        let best_rank: u64 = 999
+        let tied = false
+
+        // 1. Multi-word compound match (3 words, then 2 words).
+        let span_try: u64 = 3
+        while span_try >= 2 {
+            if idx + span_try <= spans.len() {
+                let ok = for k in 0..span_try {
+                    let w = spans[idx + k]
+                    if w.locked { break false }
+                    if k + 1 < span_try && w.stem_end != w.end { break false }
+                    if k + 1 < span_try {
+                        let sep = s[w.end..spans[idx + k + 1].start]
+                        if sep != " " && sep != "-" { break false }
+                    }
+                } else { true }
+                if ok {
+                    let glued_b = std.bytes.Bytes.with_capacity(32)
+                    let any_listed = false
+                    for k in 0..span_try {
+                        let w = spans[idx + k]
+                        let wl = ascii_letters(s[w.start..w.stem_end])
+                        if wl.is_empty() { ok = false; break }
+                        if is_listed_term(wl, terms) { any_listed = true }
+                        glued_b.push_str(wl)
+                    }
+                    let glued = glued_b.to_str() ?? ""
+                    if ok && !glued.is_empty() {
+                        let gcons = sound_consonants(glued)
+                        let cand_raw = ""
+                        let cand_rank: u64 = 999
+                        let cand_tied = false
+                        for t in terms {
+                            if !t.is_compound { continue }
+                            if any_listed && !t.is_multi { continue }
+                            let r: u64 = 999
+                            if t.letters == glued {
+                                r = 0
+                            } else if t.letters.len() >= 7 && edit_dist(glued, t.letters, 1) <= 1 {
+                                r = 1
+                            } else if t.letters.len() >= 7 && t.key.cons.len() >= 4 && t.key.cons == gcons {
+                                let lim = std.num.max(2u64, t.letters.len() / 3)
+                                let ed = edit_dist(glued, t.letters, lim)
+                                if ed <= lim { r = 1 + ed }
+                            }
+                            if r < 999 {
+                                if r < cand_rank { cand_rank = r; cand_raw = t.raw.clone(); cand_tied = false }
+                                else if r == cand_rank && t.raw != cand_raw { cand_tied = true }
+                            }
+                        }
+                        if !cand_tied && cand_rank < best_rank {
+                            best_rank = cand_rank
+                            best_raw = cand_raw
+                            best_span = span_try
+                            tied = false
+                        }
+                    }
+                }
+            }
+            span_try -= 1
+        }
+
+        // 2. Single-word casing / phonetic sound-alike match.
+        if best_span == 0 {
+            let w = spans[idx]
+            if !w.locked {
+                let stem = s[w.start..w.stem_end]
+                let heard = ascii_letters(stem)
+                // 2a. Exact letters match for mixed-case terms (macOS, GitHub, VMPal) or lowercase mid-sentence names.
+                let exact_raw = ""
+                let exact_tied = false
+                for t in terms {
+                    if t.is_multi || t.letters != heard { continue }
+                    if t.has_inner_cap || (t.is_cap_name && is_ascii_lower(stem.byte(0))) {
+                        if exact_raw.is_empty() { exact_raw = t.raw.clone() }
+                        else if exact_raw != t.raw { exact_tied = true }
+                    }
+                }
+                if !exact_tied && !exact_raw.is_empty() && exact_raw != stem {
+                    best_raw = exact_raw
+                    best_span = 1
+                } else if stem.len() >= 3 && is_ascii_upper(stem.byte(0)) && !is_listed_term(heard, terms) {
+                    // 2b. Mid-sentence capitalized word: sound-alike against capitalized vocabulary names.
+                    let all_alpha = true
+                    let has_lower = false
+                    for k in 0..stem.len() {
+                        let b = stem.byte(k)
+                        if is_ascii_lower(b) { has_lower = true }
+                        else if !is_ascii_upper(b) { all_alpha = false; break }
+                    }
+                    let opens = starts_sentence_at(s, w.start)
+                    let after_cap = idx > 0 && !opens && is_ascii_upper(s.byte(spans[idx - 1].start)) && !starts_sentence_at(s, spans[idx - 1].start)
+                    if all_alpha && has_lower && !opens && !after_cap {
+                        let hf = folded_spelling(heard)
+                        let hk = make_sound_key(heard)
+                        for t in terms {
+                            if !t.is_cap_name || t.letters.len() < 4 { continue }
+                            let r: u64 = 999
+                            if t.folded == hf {
+                                r = 0
+                            } else if sound_key_eq(t.key, hk) {
+                                let ed = edit_dist(heard, t.letters, 2)
+                                if ed <= 2 { r = 1 + ed }
+                            }
+                            if r < 999 {
+                                if r < best_rank { best_rank = r; best_raw = t.raw.clone(); best_span = 1; tied = false }
+                                else if r == best_rank && t.raw != best_raw { tied = true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_span > 0 && !tied && !best_raw.is_empty() {
+            let first = spans[idx]
+            let last = spans[idx + best_span - 1]
+            out.push_str(s[copied..first.start])
+            out.push_str(best_raw)
+            out.push_str(s[last.stem_end..last.end])
+            copied = last.end
+            idx += best_span
+        } else {
+            idx += 1
+        }
+    }
+    out.push_str(s[copied..s.len()])
+    out.to_str() ?? s.clone()
+}
+
+test "apply_vocab fixes split compounds, mixed casing, and phonetic sound-alikes without touching normal words" {
+    let vocab = parse_terms("Moonwhisper\nKestrell\nhexOS\nOpenMapStudio\nGliderpad Inbox\nZentel\nbento\nVordr\n")
+    assert apply_vocab("Moon Whisperer looks like it may not have synced.", vocab) == "Moonwhisper looks like it may not have synced."
+    assert apply_vocab("Harbor Town and Kestrel. Can you adjust it?", vocab) == "Harbor Town and Kestrell. Can you adjust it?"
+    assert apply_vocab("I'm updating HexOS on the desk.", vocab) == "I'm updating hexOS on the desk."
+    assert apply_vocab("Check open map studio and moon whisper.", vocab) == "Check OpenMapStudio and Moonwhisper."
+    assert apply_vocab("Deploy on Zental today.", vocab) == "Deploy on Zentel today."
+    assert apply_vocab("Kestrel's prompt colors.", vocab) == "Kestrel's prompt colors."
+    assert apply_vocab("Check Kestrel's prompt colors.", vocab) == "Check Kestrell's prompt colors."
+    assert apply_vocab("Bento is great and work harder.", vocab) == "Bento is great and work harder."
+    assert apply_vocab("See https://kestrel.example/hexos for details.", vocab) == "See https://kestrel.example/hexos for details."
+}
+
 test "replacements match whole words, ignore case, longest first" {
     let r = parse_rules("# names\ncobalt => Cobalt\ncobalt code => Cobalt Code\nqrx => QRX\nbad line\n => Nori\n")
     assert r.len() == 3

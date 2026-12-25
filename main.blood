@@ -41,6 +41,7 @@ extern service Mac {
 
 extern service Editor {
     fn ready() -> i32 = "clot_rewrite_ready"
+    fn vocab(terms: [u8]) = "clot_rewrite_vocab"
     fn warm() = "clot_rewrite_warm"
     fn start(text: [u8]) = "clot_rewrite_start"
     fn drop() = "clot_rewrite_drop"
@@ -149,9 +150,9 @@ fn key_code(name: str) -> i32 {
 }
 
 /// What the finished words go through on their way out.
-fn polish(words: str, rules: Vec<clot.text.Rule>, cleanup: str) -> str {
+fn polish(words: str, vocab: Vec<str>, rules: Vec<clot.text.Rule>, cleanup: str) -> str {
     let safe = clot.text.plain(words)
-    let tidy = if cleanup == "off" { safe } else { clot.text.tidy(safe) }
+    let tidy = if cleanup == "off" { safe } else { clot.text.apply_vocab(clot.text.tidy(safe), vocab) }
     clot.text.replace_all(tidy, rules)
 }
 
@@ -183,13 +184,19 @@ priv fn refusal(old: str, new: str) -> bool {
 }
 
 /// Is this an edit of `old`, and not an answer to it, a refusal, or half of it?
-fn believable(old: str, new: str) -> bool {
+fn believable(old: str, new: str, vocab: Vec<str>) -> bool {
     if new.is_empty() || new.len() > old.len() * 3 / 2 + 20 || new.len() + 20 < old.len() / 3 { return false }
     if refusal(old, new) { return false }
     let src: Vec<str> = []
     for w in old.split_whitespace() {
         let b = clot.text.bare(w)
         if !b.is_empty() { src.push(b) }
+    }
+    for term in vocab {
+        for w in term.split_whitespace() {
+            let b = clot.text.bare(w)
+            if !b.is_empty() { src.push(b) }
+        }
     }
     let total: u64 = 0
     let kept: u64 = 0
@@ -237,18 +244,18 @@ struct Ahead {
     tail_done: str = ""
 }
 
-priv fn take_edit(raw: str, n: i64, buf: Vec<u8>) -> str {
+priv fn take_edit(raw: str, n: i64, buf: Vec<u8>, vocab: Vec<str>) -> str {
     if n < 0 { return raw.clone() }
     let got = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
-    if believable(raw, got) { got } else { raw.clone() }
+    if believable(raw, got, vocab) { got } else { raw.clone() }
 }
 
-priv fn Ahead.poll(mut a: Ahead) needs { Editor } {
+priv fn Ahead.poll(mut a: Ahead, vocab: Vec<str>) needs { Editor } {
     if a.busy_kind == 0 { return }
     let buf: Vec<u8> = Vec.filled(65_536, 0u8)
     let n = Editor.result(mut buf)
     if n == -1 { return }
-    let res = take_edit(a.busy_raw, n, buf)
+    let res = take_edit(a.busy_raw, n, buf, vocab)
     if a.busy_kind == 1 {
         if a.busy_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
         a.done_parts.push(res)
@@ -270,8 +277,8 @@ fn Ahead.drop(mut a: Ahead) needs { Editor } {
 }
 
 /// Runs once per 20 ms tick while talking: rewrites finished sentences and pause drafts without blocking speech.
-fn Ahead.step(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor, Apple, Local } {
-    a.poll()
+fn Ahead.step(mut a: Ahead, t: Take, vocab: Vec<str>, rules: Vec<clot.text.Rule>) needs { Editor, Apple, Local } {
+    a.poll(vocab)
     if t.ear.fresh {
         if a.busy_kind == 2 {
             Editor.drop()
@@ -280,7 +287,7 @@ fn Ahead.step(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor,
         a.spec_valid = false
     }
     if a.busy_kind == 0 && t.parts.len() > a.consumed {
-        let p = polish(t.parts[a.consumed], rules, "full")
+        let p = polish(t.parts[a.consumed], vocab, rules, "full")
         if p.is_empty() {
             a.consumed += 1
             return
@@ -305,7 +312,7 @@ fn Ahead.step(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor,
     }
     if a.busy_kind == 0 && t.parts.len() == a.consumed && !t.ear.fresh && t.ear.heard {
         if t.draft() is .Some(d) {
-            let p = polish(d, rules, "full")
+            let p = polish(d, vocab, rules, "full")
             if !p.is_empty() {
                 let replaces = !a.raw_parts.is_empty() && starts_correction(p)
                 let want = if replaces { "${a.raw_parts[a.raw_parts.len() - 1]} $p" } else { p.clone() }
@@ -321,10 +328,10 @@ fn Ahead.step(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor,
 }
 
 /// Starts the final tail rewrite right after paste, reusing any matching in-flight or completed speculative work.
-fn Ahead.kick(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor } {
-    a.poll()
+fn Ahead.kick(mut a: Ahead, t: Take, vocab: Vec<str>, rules: Vec<clot.text.Rule>) needs { Editor } {
+    a.poll(vocab)
     let tail_start = if a.busy_kind == 1 { a.consumed + 1 } else { a.consumed }
-    let tail = if tail_start < t.parts.len() { polish(std.text.join(t.parts.slice(tail_start, t.parts.len()), " "), rules, "full") } else { "" }
+    let tail = if tail_start < t.parts.len() { polish(std.text.join(t.parts.slice(tail_start, t.parts.len()), " "), vocab, rules, "full") } else { "" }
     a.tail_raw = tail.clone()
     a.tail_replaces = false
     a.tail_ready = false
@@ -377,7 +384,7 @@ fn Ahead.finish(mut a: Ahead, old: str, before: Option<str>, names: Vec<str>, mu
     if a.busy_kind == 1 {
         let n = wait_editor(mut deferred, mut buf)
         if n == -3 { a.busy_kind = 0; return .None }
-        let res = take_edit(a.busy_raw, n, buf)
+        let res = take_edit(a.busy_raw, n, buf, names)
         if a.busy_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
         a.done_parts.push(res)
         a.consumed += 1
@@ -398,7 +405,7 @@ fn Ahead.finish(mut a: Ahead, old: str, before: Option<str>, names: Vec<str>, mu
     if !a.tail_ready {
         let n = wait_editor(mut deferred, mut buf)
         if n == -3 { a.busy_kind = 0; return .None }
-        a.tail_done = take_edit(a.busy_raw, n, buf)
+        a.tail_done = take_edit(a.busy_raw, n, buf, names)
         a.tail_ready = true
         a.busy_kind = 0
     }
@@ -408,7 +415,7 @@ fn Ahead.finish(mut a: Ahead, old: str, before: Option<str>, names: Vec<str>, mu
     }
     let body = old.trim()
     let joined = std.text.join(a.done_parts, " ").trim().clone()
-    if !believable(body, joined) { return .None }
+    if !believable(body, joined, names) { return .None }
     .Some(place(old, joined, before, names))
 }
 
@@ -421,11 +428,11 @@ priv fn wait_editor_sync(mut buf: Vec<u8>) -> i64 needs { Editor, std.sys.Clock 
 }
 
 /// Finishes an `Ahead` rewrite in headless `clot bench`.
-fn Ahead.finish_bench(mut a: Ahead, old: str) -> str needs { Editor, std.sys.Clock } {
+fn Ahead.finish_bench(mut a: Ahead, old: str, vocab: Vec<str>) -> str needs { Editor, std.sys.Clock } {
     let buf: Vec<u8> = Vec.filled(65_536, 0u8)
     if a.busy_kind == 1 {
         let n = wait_editor_sync(mut buf)
-        let res = take_edit(a.busy_raw, n, buf)
+        let res = take_edit(a.busy_raw, n, buf, vocab)
         if a.busy_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
         a.done_parts.push(res)
         a.consumed += 1
@@ -445,7 +452,7 @@ fn Ahead.finish_bench(mut a: Ahead, old: str) -> str needs { Editor, std.sys.Clo
     }
     if !a.tail_ready {
         let n = wait_editor_sync(mut buf)
-        a.tail_done = take_edit(a.busy_raw, n, buf)
+        a.tail_done = take_edit(a.busy_raw, n, buf, vocab)
         a.tail_ready = true
         a.busy_kind = 0
     }
@@ -454,7 +461,7 @@ fn Ahead.finish_bench(mut a: Ahead, old: str) -> str needs { Editor, std.sys.Clo
         a.done_parts.push(a.tail_done.clone())
     }
     let joined = std.text.join(a.done_parts, " ").trim().clone()
-    if believable(old.trim(), joined) { joined } else { old.clone() }
+    if believable(old.trim(), joined, vocab) { joined } else { old.clone() }
 }
 
 /// The edited text, or nothing when the model fails, takes over 15 seconds, or someone types, clicks or talks meanwhile.
@@ -467,7 +474,7 @@ fn rewritten(old: str, before: Option<str>, names: Vec<str>, mut deferred: Vec<i
         if n != -1 {
             if n < 0 { break }
             let new = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
-            if !believable(body, new) { break }
+            if !believable(body, new, names) { break }
             return .Some(place(old, new, before, names))
         }
         let e = Mac.next(5.0)
@@ -586,7 +593,10 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let _ = Mac.is_word("warm")
     if Apple.ready() == 0 { Apple.install() }
     warm_apple()
-    if Editor.ready() == 1 { Editor.warm() }
+    if Editor.ready() == 1 {
+        Editor.vocab(std.text.join(clot.text.parse_terms(read_or(terms_path, "")), "\n"))
+        Editor.warm()
+    }
     Mac.set_key(key_code(s.key))
     let last = ""
     let last_words = ""
@@ -738,13 +748,16 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             let model = model_of(s.model)
             if model.local() && s.model != open { model = if open.is_empty() { .Apple } else { model_of(open) } }
             Local.clean(s.cleanup != "off")
-            let names = clot.text.parse_terms(read_or(terms_path, ""))
-            let terms = std.text.join(names, "\n")
+            let vocab = clot.text.parse_terms(read_or(terms_path, ""))
+            let terms = std.text.join(vocab, "\n")
+            let names: Vec<str> = []
+            for v in vocab { names.push(v.clone()) }
             let rules = clot.text.parse_rules(read_or(rules_path, ""))
             for r in rules { names.push(r.to.clone()) }
             let before = text_before(last_words)
-            let t = Take.start(model, terms, Remote { url: s.remote_url.clone(), model: s.remote_model.clone() })
+            let t = Take.start(model, terms.clone(), Remote { url: s.remote_url.clone(), model: s.remote_model.clone() })
             let full = s.cleanup == "full" && Editor.ready() == 1
+            if Editor.ready() == 1 { Editor.vocab(terms) }
             if full { Editor.warm() }
             let ahead = Ahead {}
             Mac.paste_prepare()
@@ -771,7 +784,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 r.push(raw.view_of()[0..n], mut sound)
                 t.hear(sound)
                 if keep { for x in sound { all.push(x) } }
-                if full { ahead.step(t, rules) }
+                if full { ahead.step(t, vocab, rules) }
                 if !sound.is_empty() { Mac.level(clot.audio.loudness(sound)) }
                 if e == EV_UP || e == EV_CANCEL { end = e; break }
                 if e != 0 { deferred.push(e) }
@@ -791,7 +804,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 let words = t.release()
                 heard = words.clone()
                 if words is .Some(w) {
-                    let text = polish(w, rules, s.cleanup)
+                    let text = polish(w, vocab, rules, s.cleanup)
                     if !text.is_empty() {
                         text = fit(text, before, names)
                         Mac.paste(text)
@@ -802,7 +815,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                         last_names = names.clone()
                         other = ""
                         if full {
-                            ahead.kick(t, rules)
+                            ahead.kick(t, vocab, rules)
                             pending = .Some(move ahead)
                             deferred.push(EV_AUTO)
                         } else if s.cleanup == "full" {
@@ -868,8 +881,10 @@ fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.
     if !open_model(path) && model.local() { std.sys.Stdio.write_out("cannot open $path\n")?; return }
     if model != .Remote { warm_apple() }
     let mode = std.sys.Env.var("CLOT_FULL") ?? "off"
-    if mode == "on" && Editor.ready() == 1 { Editor.warm() }
     let terms = (std.sys.Env.var("CLOT_TERMS") ?? "").replace(",", "\n")
+    let vocab = clot.text.parse_terms(terms)
+    if Editor.ready() == 1 { Editor.vocab(terms) }
+    if mode == "on" && Editor.ready() == 1 { Editor.warm() }
     for a in 3..args.len() {
         let bytes = std.sys.Fs.read(args[a])?
         let clip: Vec<f32> = []
@@ -890,7 +905,7 @@ fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.
         while at < clip.len() {
             let n = std.num.min(320, clip.len() - at)
             t.hear(clip.view_of()[at..at + n])
-            if mode == "on" && Editor.ready() == 1 { ahead.step(t, []) }
+            if mode == "on" && Editor.ready() == 1 { ahead.step(t, vocab, []) }
             at += n
             let due = start + k * 20_000_000
             let now = std.perf.now_ns()
@@ -899,12 +914,12 @@ fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.
         }
         // The key comes up when the clip ends, even if the model is still busy with the last pause.
         let due = start + clip.len() * 1_000_000_000 / clot.audio.RATE
-        let words = polish(t.release() ?? "(failed)", [], "light")
+        let words = polish(t.release() ?? "(failed)", vocab, [], "light")
         let now = std.perf.now_ns()
         let wait = if now > due { (now - due) / 100_000 } else { 0 }
         if mode == "on" && Editor.ready() == 1 {
-            ahead.kick(t, [])
-            let full = ahead.finish_bench(words)
+            ahead.kick(t, vocab, [])
+            let full = ahead.finish_bench(words, vocab)
             let done_ns = std.perf.now_ns()
             let all = if done_ns > due { (done_ns - due) / 1_000_000 } else { 0 }
             std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\trewritten at $all ms\t$full\n")?
@@ -912,7 +927,7 @@ fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.
             Editor.start(words)
             let buf: Vec<u8> = Vec.filled(65_536, 0u8)
             let n = wait_editor_sync(mut buf)
-            let full = take_edit(words, n, buf)
+            let full = take_edit(words, n, buf, vocab)
             let done_ns = std.perf.now_ns()
             let all = if done_ns > due { (done_ns - due) / 1_000_000 } else { 0 }
             std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\trewritten at $all ms\t$full\n")?
@@ -955,11 +970,12 @@ test "a kept dictation is valid JSON, whatever was said" {
 
 test "a rewrite is an edit, not an answer" {
     let said = "um send the the invoice to Mira on Tuesday no wait Wednesday"
-    assert believable(said, "Send the invoice to Mira on Wednesday.")
-    assert !believable(said, "") && !believable("What time is it?", "I can't tell the time, but you can look at the clock in your menu bar.")
-    assert !believable("I don't give a shit about the colors just make the button work", "Sorry, I can't assist with that.")
-    assert !believable("What time is it?", "It is 3:00 PM.")
-    assert !believable("Write me a short poem about the sea.", "Waves crash softly on the quiet shore.")
+    assert believable(said, "Send the invoice to Mira on Wednesday.", [])
+    assert !believable(said, "", []) && !believable("What time is it?", "I can't tell the time, but you can look at the clock in your menu bar.", [])
+    assert !believable("I don't give a shit about the colors just make the button work", "Sorry, I can't assist with that.", [])
+    assert !believable("What time is it?", "It is 3:00 PM.", [])
+    assert !believable("Write me a short poem about the sea.", "Waves crash softly on the quiet shore.", [])
+    assert believable("Planter meter.", "Planterbox.", ["Planterbox"])
 }
 
 test "mid-sentence rewrite keeps its lower-case opener" {
@@ -982,7 +998,7 @@ test "cross-sentence self-correction cues are detected" {
 
 test "replacements have the last word" {
     let r = clot.text.parse_rules("nori => Nori\n")
-    assert polish("um, clot works", r, "light") == "Clot works"
-    assert polish("um, clot works", r, "off") == "um, Clot works"
-    assert polish("ls\nclot\u{1b}", r, "off") == "ls Clot "
+    assert polish("um, nori works", [], r, "light") == "Nori works"
+    assert polish("um, nori works", [], r, "off") == "um, Nori works"
+    assert polish("ls\nnori\u{1b}", [], r, "off") == "ls Nori "
 }
