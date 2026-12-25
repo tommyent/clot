@@ -140,6 +140,7 @@ xcrun stapler validate "$DMG"
 gatekeeper --type open --context context:primary-signature "$DMG"
 
 (cd "$OUT" && shasum -a 256 "${DMG:t}" > "${DMG:t}.sha256")
+TOOLS="$(xcodebuild -version 2>/dev/null | tr '\n' ' ' || clang --version | awk 'NR == 1')"
 {
     print -r -- "version: $VERSION ($BUILD)"
     print -r -- "commit: $(git rev-parse HEAD)"
@@ -148,7 +149,7 @@ gatekeeper --type open --context context:primary-signature "$DMG"
     print -r -- "architectures: $(lipo -archs "$APP/Contents/MacOS/$EXEC")"
     print -r -- "identity: $DEVELOPER_ID"
     print -r -- "notary: ${(j:, :)NOTARY}"
-    print -r -- "built on: macOS $(sw_vers -productVersion), $(xcodebuild -version | tr '\n' ' ')"
+    print -r -- "built on: macOS $(sw_vers -productVersion), $TOOLS"
 } > "$OUT/manifest.txt"
 cat "$OUT/manifest.txt"
 print -r -- "Verified release: $DMG"
