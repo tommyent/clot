@@ -139,9 +139,35 @@ fn text_before(last: str) -> Option<str> needs { Mac } {
     .Some((std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").clone())
 }
 
-/// Is this an edit of `old`, and not an answer to it or half of it?
+priv fn refusal(old: str, new: str) -> bool {
+    let lo = std.text.ascii_lower_str(old)
+    let ln = std.text.ascii_lower_str(new)
+    for cue in ["i can't assist", "i cannot assist", "i can't help with", "i cannot help with", "i can't fulfill", "i cannot fulfill", "i'm sorry, i can't", "i'm sorry, i cannot", "sorry, i can't", "sorry, i cannot", "as an ai", "as a language model"] {
+        if ln.contains(cue) && !lo.contains(cue) { return true }
+    }
+    false
+}
+
+/// Is this an edit of `old`, and not an answer to it, a refusal, or half of it?
 fn believable(old: str, new: str) -> bool {
-    !new.is_empty() && new.len() <= old.len() * 3 / 2 + 20 && new.len() + 20 >= old.len() / 3
+    if new.is_empty() || new.len() > old.len() * 3 / 2 + 20 || new.len() + 20 < old.len() / 3 { return false }
+    if refusal(old, new) { return false }
+    let src: Vec<str> = []
+    for w in old.split_whitespace() {
+        let b = clot.text.bare(w)
+        if !b.is_empty() { src.push(b) }
+    }
+    let total: u64 = 0
+    let kept: u64 = 0
+    for w in new.split_whitespace() {
+        let b = clot.text.bare(w)
+        if b.is_empty() { continue }
+        total += 1
+        for s in src {
+            if s == b { kept += 1; break }
+        }
+    }
+    total > 0 && kept * 5 >= total * 3
 }
 
 /// The edited text, or nothing when the model fails, takes over 15 seconds, or someone types, clicks or talks meanwhile.
@@ -512,6 +538,9 @@ test "a rewrite is an edit, not an answer" {
     let said = "um send the the invoice to Mira on Tuesday no wait Wednesday"
     assert believable(said, "Send the invoice to Mira on Wednesday.")
     assert !believable(said, "") && !believable("What time is it?", "I can't tell the time, but you can look at the clock in your menu bar.")
+    assert !believable("I don't give a shit about the colors just make the button work", "Sorry, I can't assist with that.")
+    assert !believable("What time is it?", "It is 3:00 PM.")
+    assert !believable("Write me a short poem about the sea.", "Waves crash softly on the quiet shore.")
 }
 
 test "replacements have the last word" {
