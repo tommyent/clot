@@ -727,6 +727,8 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             let first_sound: u64 = 0
             let keep = s.keep == "on" && !Mac.secret()
             let all: Vec<f32> = []
+            let heard: Option<str> = .None
+            let typed = ""
             kept = .None
             let end = EV_CANCEL
             let tick = std.perf.now_ns()
@@ -760,8 +762,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 }
                 let quiet = t.ear.quiet * 20
                 let words = t.release()
-                let heard = words.clone()
-                let typed = ""
+                heard = words.clone()
                 if words is .Some(w) {
                     let text = polish(w, rules, s.cleanup)
                     if !text.is_empty() {
@@ -792,19 +793,19 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     last = "The model gave no answer"
                     Mac.icon(2)
                 }
-                if keep {
-                    // Also when nothing came out: those are the ones to learn from.
-                    let k = Kept { at: Mac.clock(), model: "${t.model}", heard, typed: typed.clone(), shown: typed }
-                    Mac.keep("${k.at}.wav", wav(all).view_of())
-                    Mac.keep("${k.at}.json", k.json())
-                    kept = .Some(k)
-                }
             } else {
                 if full { ahead.drop() }
                 Mac.icon(0)
             }
             Mac.mic_stop()
             Mac.hide(if end == EV_UP { sound_of(s.sounds) } else { 0 })
+            if keep && end == EV_UP && !Mac.secret() {
+                // Also when nothing came out: those are the ones to learn from.
+                let k = Kept { at: Mac.clock(), model: "${t.model}", heard, typed: typed.clone(), shown: typed }
+                Mac.keep("${k.at}.wav", wav(all).view_of())
+                Mac.keep("${k.at}.json", k.json())
+                kept = .Some(k)
+            }
             draw_menu(s, last, have)
         }
     }

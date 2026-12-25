@@ -187,12 +187,8 @@ static CFTypeRef ax(AXUIElementRef e, CFStringRef name) {
     return AXUIElementCopyAttributeValue(e, name, &v) ? NULL : v;
 }
 
-static bool secret;  // the cursor was in a password field at key down
-
 /// The last characters before the cursor. -1 when the app does not say.
 int64_t clot_before(uint8_t *out, size_t cap) {
-    // Browsers and most password fields switch this on while they have the cursor.
-    secret = IsSecureEventInputEnabled();
     AXUIElementRef a = AXUIElementCreateApplication(front());
     AXUIElementSetMessagingTimeout(a, 0.1);  // sound is already being recorded, so this costs no words
     AXUIElementRef f = ax(a, kAXFocusedUIElementAttribute);
@@ -200,8 +196,6 @@ int64_t clot_before(uint8_t *out, size_t cap) {
     if (!f) return -1;
     AXUIElementSetMessagingTimeout(f, 0.1);
     int64_t got = -1;
-    CFTypeRef kind = ax(f, kAXSubroleAttribute);
-    if (kind) { secret = secret || CFEqual(kind, kAXSecureTextFieldSubrole); CFRelease(kind); }
     CFTypeRef sel = ax(f, kAXSelectedTextRangeAttribute);
     CFRange r;
     if (sel && AXValueGetValue(sel, kAXValueTypeCFRange, &r) && r.location >= 0) {
@@ -601,8 +595,23 @@ static void keep_write(NSString *dir, NSString *name, NSData *d) {
 }
 
 int64_t clot_clock(void) { return (int64_t)(NSDate.date.timeIntervalSince1970 * 1000); }
-/// When nothing was touched since the last paste, `secret` still speaks for the same field.
-bool clot_secret(void) { return secret || IsSecureEventInputEnabled(); }
+
+/// Is the cursor in a password field right now? Browsers and most password fields switch secure input on while they
+/// have it. Asked at key down and again after the paste, because the cursor can move while someone talks.
+bool clot_secret(void) {
+    if (IsSecureEventInputEnabled()) return true;
+    AXUIElementRef a = AXUIElementCreateApplication(front());
+    AXUIElementSetMessagingTimeout(a, 0.1);
+    AXUIElementRef f = ax(a, kAXFocusedUIElementAttribute);
+    CFRelease(a);
+    if (!f) return false;
+    AXUIElementSetMessagingTimeout(f, 0.1);
+    CFTypeRef kind = ax(f, kAXSubroleAttribute);
+    bool yes = kind && CFEqual(kind, kAXSecureTextFieldSubrole);
+    if (kind) CFRelease(kind);
+    CFRelease(f);
+    return yes;
+}
 
 /// Old ones go even when keeping is switched off, so this runs from the start and every hour.
 void clot_keep_open(void) {
