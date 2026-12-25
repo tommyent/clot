@@ -1,0 +1,34 @@
+# Invented test names used by Clot's unit tests.
+# `./build.sh test` checks that every `parse_terms` and `parse_rules` call in a test
+# uses only names listed here (never real vocabulary, replacements, or client names).
+
+OpenMapStudio
+Acme Corp
+QRX
+Moonwhisper
+Kestrell
+hexOS
+Gliderpad Inbox
+Zentel
+Vordr
+Cobalt
+Cobalt Code
+Windscale
+Quartz Forms
+Crispbread
+Planterbox
+Nori
+Taro
+Mira
+Bramble
+What the Dock
+bento
+
+# Generic punctuation and symbol tokens for replacement-rule syntax tests.
+dot com
+.com
+slash
+/
+full stop
+at sign
+@
