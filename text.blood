@@ -29,8 +29,20 @@ pub fn parse_terms(file: str) -> Vec<str> {
     out
 }
 
-/// Letters, digits and every non-ASCII byte count as part of a word.
-priv fn wordy(b: u8) -> bool { std.text.is_ascii_alnum(b) || b >= 128 }
+/// Letters, digits, and non-ASCII characters outside Latin-1 symbols (0xc2) and general punctuation (0xe2).
+priv fn wordy_lead(b: u8) -> bool { std.text.is_ascii_alnum(b) || (b >= 0xc3 && b != 0xe2) }
+
+priv fn prev_char(s: str, end: u64) -> u64 {
+    let i = end - 1
+    while i > 0 && s.byte(i) >= 0x80 && s.byte(i) < 0xc0 { i -= 1 }
+    i
+}
+
+priv fn next_char(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && s.byte(i) >= 0x80 && s.byte(i) < 0xc0 { i += 1 }
+    i
+}
 
 /// Does `from` (already lower case) match `s` at `at`, ignoring ASCII case, as whole words?
 priv fn matches_at(s: str, at: u64, from: str) -> bool {
@@ -39,11 +51,11 @@ priv fn matches_at(s: str, at: u64, from: str) -> bool {
     for i in 0..from.len() {
         if std.text.ascii_lower(s.byte(at + i)) != from.byte(i) { return false }
     }
-    if at > 0 && wordy(s.byte(at - 1)) && wordy(from.byte(0)) { return false }
-    !(end < s.len() && wordy(s.byte(end)) && wordy(from.byte(from.len() - 1)))
+    if at > 0 && wordy_lead(s.byte(prev_char(s, at))) && wordy_lead(from.byte(0)) { return false }
+    !(end < s.len() && wordy_lead(s.byte(end)) && wordy_lead(from.byte(prev_char(from, from.len()))))
 }
 
-priv fn joins(to: str) -> bool { to.len() > 1 && to.byte(0) == '.' && wordy(to.byte(1)) }
+priv fn joins(to: str) -> bool { to.len() > 1 && to.byte(0) == '.' && wordy_lead(to.byte(1)) }
 
 pub fn replace_all(s: str, rules: Vec<Rule>) -> str {
     if rules.is_empty() { return s.clone() }
@@ -123,7 +135,7 @@ pub fn mid_sentence(before: str) -> bool {
 pub fn plain_opener(words: str, names: Vec<str>) -> str {
     let n: u64 = 0
     while n < words.len() && !is_space(words.byte(n)) { n += 1 }
-    while n > 0 && !wordy(words.byte(n - 1)) { n -= 1 }
+    while n > 0 && !wordy_lead(words.byte(prev_char(words, n))) { n = prev_char(words, n) }
     if n == 0 || words.byte(0) < 'A' || words.byte(0) > 'Z' { return "" }
     if words.byte(0) == 'I' && (n == 1 || !std.text.is_ascii_alnum(words.byte(1))) { return "" }
     for i in 1..n {
@@ -132,7 +144,7 @@ pub fn plain_opener(words: str, names: Vec<str>) -> str {
     }
     let first = words[0..n].clone()
     for name in names {
-        if words.starts_with(name) && (words.len() == name.len() || !wordy(words.byte(name.len()))) { return "" }
+        if words.starts_with(name) && (words.len() == name.len() || !wordy_lead(words.byte(name.len()))) { return "" }
     }
     std.text.ascii_lower_str(first)
 }
@@ -147,8 +159,8 @@ pub fn uncapital(words: str) -> str {
 priv fn bare(w: str) -> str {
     let a: u64 = 0
     let b = w.len()
-    while a < b && !wordy(w.byte(a)) { a += 1 }
-    while b > a && !wordy(w.byte(b - 1)) { b -= 1 }
+    while a < b && !wordy_lead(w.byte(a)) { a = next_char(w, a) }
+    while b > a && !wordy_lead(w.byte(prev_char(w, b))) { b = prev_char(w, b) }
     std.text.ascii_lower_str(w[a..b].clone())
 }
 
@@ -185,7 +197,7 @@ pub fn tidy(s: str) -> str {
                 // "it works, um." keeps its full stop.
                 let last = kept.pop() ?? ""
                 let end = last.len()
-                while end > 0 && !wordy(last.byte(end - 1)) { end -= 1 }
+                while end > 0 && !wordy_lead(last.byte(prev_char(last, end))) { end = prev_char(last, end) }
                 let fixed = last[0..end].clone()
                 fixed.push(w[w.len() - 1..w.len()])
                 kept.push(fixed)
@@ -269,4 +281,11 @@ test "tidy drops stutters but not real doubles" {
 test "tidy leaves clean text alone" {
     assert tidy("Move the meeting to 3:30") == "Move the meeting to 3:30"
     assert tidy("") == ""
+}
+
+test "unicode punctuation counts as a word boundary" {
+    let r = parse_rules("cobalt => Cobalt\nqrx => QRX\n")
+    assert replace_all("cobalt\u{2019}s \u{201c}qrx\u{201d} qrx\u{2014}ok", r) == "Cobalt\u{2019}s \u{201c}QRX\u{201d} QRX\u{2014}ok"
+    assert tidy("Um\u{2026} so this works.") == "So this works."
+    assert plain_opener("Bramble\u{2019}s here", parse_terms("Bramble")) == ""
 }
