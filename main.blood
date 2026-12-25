@@ -174,7 +174,7 @@ fn draw_menu(s: Settings, last: str, have_parakeet: bool) needs { Mac } {
     line(99, "Quit Clot", false)
 }
 
-fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     Mac.open()
     let home = app_folder()
     std.sys.Fs.make_dir_all(home)?
@@ -200,9 +200,14 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Stdio } fails { std
     draw_menu(s, last, have)
 
     let raw: Vec<f32> = Vec.filled(96_000, 0.0f32)
+    let deferred: Vec<i32> = []
     loop {
         let waiting = Mac.access() != 0
-        let ev = Mac.next(if waiting { 1000.0 } else { -1.0 })
+        let ev = if deferred.is_empty() { Mac.next(if waiting { 1000.0 } else { -1.0 }) } else {
+            let head = deferred[0]
+            deferred = deferred.slice(1, deferred.len())
+            head
+        }
         if waiting && Mac.access() == 0 {
             Mac.icon(0)
             draw_menu(s, last, have)
@@ -211,6 +216,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Stdio } fails { std
             have = std.sys.Fs.exists(parakeet_path) ?? false
             if have && open_parakeet(parakeet_path) {
                 loaded = true
+                s = Settings.parse(read_or(settings_path, "{}"))
                 s.model = "parakeet"
                 save(settings_path, s.json())
             }
@@ -274,11 +280,12 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Stdio } fails { std
                 r.push(raw.view_of()[0..n], mut sound)
                 t.hear(sound)
                 if e == EV_UP || e == EV_CANCEL { end = e; break }
+                if e != 0 { deferred.push(e) }
             }
             if end == EV_UP {
                 // Let go on the last word? Its end is still on its way through the microphone.
                 while t.unfinished() && Mac.since_up() < Mac.mic_lag() {
-                    let _ = Mac.next(5.0)
+                    std.sys.Clock.sleep(std.time.nanos(5_000_000))
                     let n = Mac.mic_read(mut raw)
                     let sound: Vec<f32> = []
                     r.push(raw.view_of()[0..n], mut sound)

@@ -442,7 +442,7 @@ void clot_fetch(const uint8_t *url, size_t url_n, const uint8_t *path, size_t pa
             NSMutableString *hex = [NSMutableString string];
             for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", h[i]];
             NSURL *to = [NSURL fileURLWithPath:dest];
-            if ([hex isEqual:want] && [NSFileManager.defaultManager moveItemAtURL:tmp toURL:to error:nil]) state = 101;  // only fetched when missing
+            if ([hex isEqual:want] && [NSFileManager.defaultManager replaceItemAtURL:to withItemAtURL:tmp backupItemName:nil options:0 resultingItemURL:nil error:nil]) state = 101;
         }
         fetch_state = state;
         post(EV_FETCHED);
