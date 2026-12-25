@@ -64,6 +64,15 @@ print -r -- "$STAMP" | awk -v sdk="$SDK" -v minos="$MINOS" '
     END { exit bad || !n }' \
     || fail "the app's binary should name minos $MINOS (LSMinimumSystemVersion) and sdk $SDK, and has: $(print -r -- "$STAMP" | awk '$1 == "minos" || $1 == "sdk" { printf "%s %s; ", $1, $2 }')"
 
+# A bundled library built for a newer macOS than the app names would stop the app from opening on the older one.
+autoload -Uz is-at-least
+for f in "$APP"/Contents/**/*(.ND); do
+    [[ "$(file -b "$f")" == Mach-O* ]] || continue
+    for v in $(vtool -show-build "$f" | awk '$1 == "minos" { print $2 }'); do
+        is-at-least "$v" "$MINOS" || fail "$f needs macOS $v, and the app says $MINOS"
+    done
+done
+
 # Nested code first, deepest first, without --deep; then the app with its own entitlements.
 for f in "$APP"/Contents/**/*(NDod); do
     [[ -h "$f" || "$f" == "$APP/Contents/MacOS/$EXEC" ]] && continue

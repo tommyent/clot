@@ -8,7 +8,7 @@
   Push-to-talk dictation for macOS. Hold a key, talk, let go, and the words are there.
 </p>
 
-macOS 27 or later, Apple silicon.
+macOS 26 or later, Apple silicon.
 
 ## How it works
 
@@ -102,3 +102,7 @@ CLOT_PARAKEET=/path/to/model.gguf \
 - First argument: `apple`, `parakeet`, `cohere`, or `remote`.
 - Second argument: trailing silence in milliseconds between the last word and release.
 - Optional environment variables: `CLOT_FULL=on|after` (time Full cleanup), `CLOT_TERMS` (comma-separated vocabulary), `CLOT_URL`, and `CLOT_MODEL`.
+
+## License
+
+[MIT](LICENSE)
