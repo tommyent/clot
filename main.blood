@@ -176,6 +176,254 @@ fn place(old: str, new: str, before: Option<str>, names: Vec<str>) -> str needs 
     if before is .Some(_) { fit(new, before, names) } else if old.starts_with(" ") { " $new" } else { new.clone() }
 }
 
+/// Does this text start with a self-correction that could reach back into the sentence before it?
+fn starts_correction(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    for cue in ["actually", "no wait", "no sorry", "wait", "sorry", "no,", "i mean", "scratch that", "never mind", "nevermind", "make that", "change that", "or rather", "instead", "hold on", "correction", "oops", "whoops"] {
+        if low == cue || low.starts_with("$cue ") || low.starts_with("$cue,") || low.starts_with("$cue.") { return true }
+    }
+    false
+}
+
+/// Rewrites finished parts and pause drafts while the key is still down, so release only finishes the tail.
+struct Ahead {
+    raw_parts: Vec<str> = []
+    done_parts: Vec<str> = []
+    consumed: u64 = 0
+    /// 0 idle, 1 rewriting a closed part, 2 speculatively rewriting the current pause draft or final tail.
+    busy_kind: i32 = 0
+    busy_raw: str = ""
+    busy_replaces: bool = false
+    spec_valid: bool = false
+    spec_raw: str = ""
+    spec_done: str = ""
+    spec_replaces: bool = false
+    tail_raw: str = ""
+    tail_replaces: bool = false
+    tail_ready: bool = false
+    tail_done: str = ""
+}
+
+priv fn take_edit(raw: str, n: i64, buf: Vec<u8>) -> str {
+    if n < 0 { return raw.clone() }
+    let got = clot.text.plain(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "").trim().clone()
+    if believable(raw, got) { got } else { raw.clone() }
+}
+
+priv fn Ahead.poll(mut a: Ahead) needs { Editor } {
+    if a.busy_kind == 0 { return }
+    let buf: Vec<u8> = Vec.filled(65_536, 0u8)
+    let n = Editor.result(mut buf)
+    if n == -1 { return }
+    let res = take_edit(a.busy_raw, n, buf)
+    if a.busy_kind == 1 {
+        if a.busy_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
+        a.done_parts.push(res)
+        a.consumed += 1
+    } else {
+        a.spec_valid = true
+        a.spec_raw = a.busy_raw.clone()
+        a.spec_done = res
+        a.spec_replaces = a.busy_replaces
+    }
+    a.busy_kind = 0
+}
+
+fn Ahead.drop(mut a: Ahead) needs { Editor } {
+    if a.busy_kind != 0 {
+        Editor.drop()
+        a.busy_kind = 0
+    }
+}
+
+/// Runs once per 20 ms tick while talking: rewrites finished sentences and pause drafts without blocking speech.
+fn Ahead.step(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor, Apple, Local } {
+    a.poll()
+    if t.ear.fresh {
+        if a.busy_kind == 2 {
+            Editor.drop()
+            a.busy_kind = 0
+        }
+        a.spec_valid = false
+    }
+    if a.busy_kind == 0 && t.parts.len() > a.consumed {
+        let p = polish(t.parts[a.consumed], rules, "full")
+        if p.is_empty() {
+            a.consumed += 1
+            return
+        }
+        let replaces = !a.raw_parts.is_empty() && starts_correction(p)
+        let want = if replaces { "${a.raw_parts[a.raw_parts.len() - 1]} $p" } else { p.clone() }
+        if replaces { let _ = a.raw_parts.pop() ?? "" }
+        a.raw_parts.push(want.clone())
+        if a.spec_valid && a.spec_raw == want && a.spec_replaces == replaces {
+            if replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
+            a.done_parts.push(a.spec_done.clone())
+            a.consumed += 1
+            a.spec_valid = false
+        } else {
+            a.spec_valid = false
+            Editor.start(want)
+            a.busy_kind = 1
+            a.busy_raw = want
+            a.busy_replaces = replaces
+        }
+        return
+    }
+    if a.busy_kind == 0 && t.parts.len() == a.consumed && !t.ear.fresh && t.ear.heard {
+        if t.draft() is .Some(d) {
+            let p = polish(d, rules, "full")
+            if !p.is_empty() {
+                let replaces = !a.raw_parts.is_empty() && starts_correction(p)
+                let want = if replaces { "${a.raw_parts[a.raw_parts.len() - 1]} $p" } else { p.clone() }
+                if !a.spec_valid || a.spec_raw != want || a.spec_replaces != replaces {
+                    Editor.start(want)
+                    a.busy_kind = 2
+                    a.busy_raw = want
+                    a.busy_replaces = replaces
+                }
+            }
+        }
+    }
+}
+
+/// Starts the final tail rewrite right after paste, reusing any matching in-flight or completed speculative work.
+fn Ahead.kick(mut a: Ahead, t: Take, rules: Vec<clot.text.Rule>) needs { Editor } {
+    a.poll()
+    let tail_start = if a.busy_kind == 1 { a.consumed + 1 } else { a.consumed }
+    let tail = if tail_start < t.parts.len() { polish(std.text.join(t.parts.slice(tail_start, t.parts.len()), " "), rules, "full") } else { "" }
+    a.tail_raw = tail.clone()
+    a.tail_replaces = false
+    a.tail_ready = false
+    a.tail_done = ""
+    if a.busy_kind == 1 { return }
+    if tail.is_empty() {
+        if a.busy_kind == 2 {
+            Editor.drop()
+            a.busy_kind = 0
+        }
+        a.tail_ready = true
+        return
+    }
+    let replaces = !a.raw_parts.is_empty() && starts_correction(tail)
+    let want = if replaces { "${a.raw_parts[a.raw_parts.len() - 1]} $tail" } else { tail.clone() }
+    a.tail_raw = want.clone()
+    a.tail_replaces = replaces
+    if a.spec_valid && a.spec_raw == want && a.spec_replaces == replaces {
+        if a.busy_kind == 2 {
+            Editor.drop()
+            a.busy_kind = 0
+        }
+        a.tail_ready = true
+        a.tail_done = a.spec_done.clone()
+    } else if a.busy_kind == 2 && a.busy_raw == want && a.busy_replaces == replaces {
+        // Already running in the background.
+    } else {
+        Editor.start(want)
+        a.busy_kind = 2
+        a.busy_raw = want
+        a.busy_replaces = replaces
+    }
+}
+
+priv fn wait_editor(mut deferred: Vec<i32>, mut buf: Vec<u8>) -> i64 needs { Mac, Editor } {
+    for _ in 0..3000 {
+        let n = Editor.result(mut buf)
+        if n != -1 { return n }
+        let e = Mac.next(5.0)
+        if e != 0 && e != EV_REWRITE { deferred.push(e) }
+        if e == EV_DOWN || !Mac.undisturbed() { break }
+    }
+    Editor.drop()
+    -3
+}
+
+/// Finishes an `Ahead` rewrite in the app, aborting immediately if someone types, clicks or talks.
+fn Ahead.finish(mut a: Ahead, old: str, before: Option<str>, names: Vec<str>, mut deferred: Vec<i32>) -> Option<str> needs { Mac, Editor } {
+    let buf: Vec<u8> = Vec.filled(65_536, 0u8)
+    if a.busy_kind == 1 {
+        let n = wait_editor(mut deferred, mut buf)
+        if n == -3 { a.busy_kind = 0; return .None }
+        let res = take_edit(a.busy_raw, n, buf)
+        if a.busy_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
+        a.done_parts.push(res)
+        a.consumed += 1
+        a.busy_kind = 0
+        if a.tail_raw.is_empty() {
+            a.tail_ready = true
+        } else {
+            let replaces = !a.raw_parts.is_empty() && starts_correction(a.tail_raw)
+            let want = if replaces { "${a.raw_parts[a.raw_parts.len() - 1]} ${a.tail_raw}" } else { a.tail_raw.clone() }
+            a.tail_raw = want.clone()
+            a.tail_replaces = replaces
+            Editor.start(want)
+            a.busy_kind = 2
+            a.busy_raw = want
+            a.busy_replaces = replaces
+        }
+    }
+    if !a.tail_ready {
+        let n = wait_editor(mut deferred, mut buf)
+        if n == -3 { a.busy_kind = 0; return .None }
+        a.tail_done = take_edit(a.busy_raw, n, buf)
+        a.tail_ready = true
+        a.busy_kind = 0
+    }
+    if !a.tail_done.is_empty() {
+        if a.tail_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
+        a.done_parts.push(a.tail_done.clone())
+    }
+    let body = old.trim()
+    let joined = std.text.join(a.done_parts, " ").trim().clone()
+    if !believable(body, joined) { return .None }
+    .Some(place(old, joined, before, names))
+}
+
+priv fn wait_editor_sync(mut buf: Vec<u8>) -> i64 needs { Editor, std.sys.Clock } {
+    loop {
+        let n = Editor.result(mut buf)
+        if n != -1 { return n }
+        std.sys.Clock.sleep(std.time.nanos(2_000_000))
+    }
+}
+
+/// Finishes an `Ahead` rewrite in headless `clot bench`.
+fn Ahead.finish_bench(mut a: Ahead, old: str) -> str needs { Editor, std.sys.Clock } {
+    let buf: Vec<u8> = Vec.filled(65_536, 0u8)
+    if a.busy_kind == 1 {
+        let n = wait_editor_sync(mut buf)
+        let res = take_edit(a.busy_raw, n, buf)
+        if a.busy_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
+        a.done_parts.push(res)
+        a.consumed += 1
+        a.busy_kind = 0
+        if a.tail_raw.is_empty() {
+            a.tail_ready = true
+        } else {
+            let replaces = !a.raw_parts.is_empty() && starts_correction(a.tail_raw)
+            let want = if replaces { "${a.raw_parts[a.raw_parts.len() - 1]} ${a.tail_raw}" } else { a.tail_raw.clone() }
+            a.tail_raw = want.clone()
+            a.tail_replaces = replaces
+            Editor.start(want)
+            a.busy_kind = 2
+            a.busy_raw = want
+            a.busy_replaces = replaces
+        }
+    }
+    if !a.tail_ready {
+        let n = wait_editor_sync(mut buf)
+        a.tail_done = take_edit(a.busy_raw, n, buf)
+        a.tail_ready = true
+        a.busy_kind = 0
+    }
+    if !a.tail_done.is_empty() {
+        if a.tail_replaces && !a.done_parts.is_empty() { let _ = a.done_parts.pop() ?? "" }
+        a.done_parts.push(a.tail_done.clone())
+    }
+    let joined = std.text.join(a.done_parts, " ").trim().clone()
+    if believable(old.trim(), joined) { joined } else { old.clone() }
+}
+
 /// The edited text, or nothing when the model fails, takes over 15 seconds, or someone types, clicks or talks meanwhile.
 fn rewritten(old: str, before: Option<str>, names: Vec<str>, mut deferred: Vec<i32>) -> Option<str> needs { Mac, Editor } {
     let body = old.trim()
@@ -293,6 +541,8 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let last_words = ""
     let last_before: Option<str> = .None
     let last_names: Vec<str> = []
+    let pasted_ns: u64 = 0
+    let pending: Option<Ahead> = .None
     // The other version of the last dictation, once it has been rewritten.
     let other = ""
     let access = Mac.access()
@@ -361,8 +611,14 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             let auto = ev == EV_AUTO
             let fresh = other.is_empty()
             let new: Option<str> = .None
+            let queued = std.mem.take(mut pending)
             if !last_words.is_empty() && Mac.undisturbed() {
-                if !fresh { new = .Some(other.clone()) } else if Editor.ready() == 1 {
+                if !fresh {
+                    if queued is .Some(q) { q.drop() }
+                    new = .Some(other.clone())
+                } else if auto && queued is .Some(q) {
+                    new = q.finish(last_words, last_before, last_names, mut deferred)
+                } else if Editor.ready() == 1 {
                     if !auto {
                         Mac.show(s.drop != "off", 0)
                         Mac.level(0.05)
@@ -370,13 +626,29 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     new = rewritten(last_words, last_before, last_names, mut deferred)
                     if !auto { Mac.hide(0) }
                 }
+            } else if queued is .Some(q) {
+                q.drop()
             }
             let done = false
             if new is .Some(w) {
-                if w == last_words { done = true } else if Mac.swap(last_words, w) {
-                    done = true
-                    other = last_words.clone()
-                    last_words = w.clone()
+                if w == last_words { done = true } else {
+                    // If a pre-computed rewrite finished right after paste, give the front app a moment to read the pasteboard.
+                    let abort = !Mac.undisturbed()
+                    while !abort && auto && std.perf.now_ns() - pasted_ns < 50_000_000 {
+                        let e = Mac.next(5.0)
+                        if e != 0 && e != EV_REWRITE { deferred.push(e) }
+                        if e == EV_DOWN || !Mac.undisturbed() { abort = true; break }
+                    }
+                    if !abort {
+                        let e = Mac.next(0.0)
+                        if e != 0 && e != EV_REWRITE { deferred.push(e) }
+                        if e == EV_DOWN || !Mac.undisturbed() { abort = true }
+                    }
+                    if !abort && Mac.swap(last_words, w) {
+                        done = true
+                        other = last_words.clone()
+                        last_words = w.clone()
+                    }
                 }
             }
             if !done && !auto { Mac.beep() }
@@ -402,7 +674,9 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             for r in rules { names.push(r.to.clone()) }
             let before = text_before(last_words)
             let t = Take.start(model, terms, Remote { url: s.remote_url.clone(), model: s.remote_model.clone() })
-            if s.cleanup == "full" && Editor.ready() == 1 { Editor.warm() }
+            let full = s.cleanup == "full" && Editor.ready() == 1
+            if full { Editor.warm() }
+            let ahead = Ahead {}
             Mac.paste_prepare()
             // The microphone is on by now, so nothing said is lost while this appears.
             Mac.show(s.drop != "off", sound_of(s.sounds))
@@ -421,6 +695,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 let sound: Vec<f32> = []
                 r.push(raw.view_of()[0..n], mut sound)
                 t.hear(sound)
+                if full { ahead.step(t, rules) }
                 if !sound.is_empty() { Mac.level(clot.audio.loudness(sound)) }
                 if e == EV_UP || e == EV_CANCEL { end = e; break }
                 if e != 0 { deferred.push(e) }
@@ -442,21 +717,32 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     if !text.is_empty() {
                         text = fit(text, before, names)
                         Mac.paste(text)
+                        pasted_ns = std.perf.now_ns()
                         last_words = text.clone()
                         last_before = before.clone()
                         last_names = names.clone()
                         other = ""
-                        if s.cleanup == "full" { deferred.push(EV_AUTO) }
+                        if full {
+                            ahead.kick(t, rules)
+                            pending = .Some(move ahead)
+                            deferred.push(EV_AUTO)
+                        } else if s.cleanup == "full" {
+                            deferred.push(EV_AUTO)
+                        }
                         let took = Mac.since_up()
                         last = if t.model == model { "Last: ${took.to_u64()} ms after release" } else { "Last: ${took.to_u64()} ms, ${t.model} stepped in" }
                         note("$home/timing.log", "${t.model}\t${t.total / 16} ms sound\t$quiet ms quiet before release\t${first_sound / 1_000_000} ms to first sound\t${took.to_u64()} ms release to paste\t${t.runs} runs\t${gap / 1_000_000} ms longest tick\t${t.pcm.len() / 16} ms left at release\n")
+                    } else if full {
+                        ahead.drop()
                     }
                     Mac.icon(0)
                 } else {
+                    if full { ahead.drop() }
                     last = "The model gave no answer"
                     Mac.icon(2)
                 }
             } else {
+                if full { ahead.drop() }
                 Mac.icon(0)
             }
             Mac.mic_stop()
@@ -485,12 +771,15 @@ priv fn sample(b: [u8]) -> f32 {
 
 /// `clot bench <apple|parakeet|remote> <gap ms> <clip.f32>...`: plays clips at speaking speed through the same code as
 /// the app and prints the wait after release. The gap is the quiet between the last word and the key coming up.
-fn bench(args: Vec<str>) needs { Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+/// Set `CLOT_FULL=on` to time Full cleanup at speaking pace, or `CLOT_FULL=after` for post-release only.
+fn bench(args: Vec<str>) needs { Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let model = model_of(args[1])
     let gap = (std.num.parse_u64(args[2]) ?? 200) * 16
     let path = std.sys.Env.var("CLOT_PARAKEET") ?? ""
     if !open_parakeet(path) && model == .Parakeet { std.sys.Stdio.write_out("cannot open $path\n")?; return }
     if model != .Remote { warm_apple() }
+    let mode = std.sys.Env.var("CLOT_FULL") ?? "off"
+    if mode == "on" && Editor.ready() == 1 { Editor.warm() }
     let terms = (std.sys.Env.var("CLOT_TERMS") ?? "").replace(",", "\n")
     for a in 3..args.len() {
         let bytes = std.sys.Fs.read(args[a])?
@@ -504,12 +793,15 @@ fn bench(args: Vec<str>) needs { Apple, Local, Net, std.sys.Fs, std.sys.Clock, s
             clip.push((seed % 17).to_f32() / 40_000.0f32 - 0.0002f32)
         }
         let t = Take.start(model, terms.clone(), Remote { url: std.sys.Env.var("CLOT_URL") ?? "", model: "bench" })
+        let ahead = Ahead {}
+        if mode == "on" && Editor.ready() == 1 { Editor.warm() }
         let start = std.perf.now_ns()
         let at: u64 = 0
         let k: u64 = 1
         while at < clip.len() {
             let n = std.num.min(320, clip.len() - at)
             t.hear(clip.view_of()[at..at + n])
+            if mode == "on" && Editor.ready() == 1 { ahead.step(t, []) }
             at += n
             let due = start + k * 20_000_000
             let now = std.perf.now_ns()
@@ -521,7 +813,23 @@ fn bench(args: Vec<str>) needs { Apple, Local, Net, std.sys.Fs, std.sys.Clock, s
         let words = polish(t.release() ?? "(failed)", [], "light")
         let now = std.perf.now_ns()
         let wait = if now > due { (now - due) / 100_000 } else { 0 }
-        std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\t$words\n")?
+        if mode == "on" && Editor.ready() == 1 {
+            ahead.kick(t, [])
+            let full = ahead.finish_bench(words)
+            let done_ns = std.perf.now_ns()
+            let all = if done_ns > due { (done_ns - due) / 1_000_000 } else { 0 }
+            std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\trewritten at $all ms\t$full\n")?
+        } else if mode == "after" && Editor.ready() == 1 {
+            Editor.start(words)
+            let buf: Vec<u8> = Vec.filled(65_536, 0u8)
+            let n = wait_editor_sync(mut buf)
+            let full = take_edit(words, n, buf)
+            let done_ns = std.perf.now_ns()
+            let all = if done_ns > due { (done_ns - due) / 1_000_000 } else { 0 }
+            std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\trewritten at $all ms\t$full\n")?
+        } else {
+            std.sys.Stdio.write_out("${t.model}\t${clip.len() / 16} ms\twait ${wait / 10}.${wait % 10} ms\truns ${t.runs}\t$words\n")?
+        }
     }
 }
 
@@ -564,6 +872,14 @@ test "mid-sentence rewrite keeps its lower-case opener" {
         assert place(" Mira can do it", "Mira can do it.", before, names) == " Mira can do it."
         assert place(" Ship it", "Ship it.", .Some("Done."), names) == " Ship it."
     }
+}
+
+test "cross-sentence self-correction cues are detected" {
+    assert starts_correction("No wait, Wednesday.")
+    assert starts_correction("Actually, go ahead and merge it.")
+    assert starts_correction("I mean 250 dollars.")
+    assert !starts_correction("We can talk about it later.")
+    assert !starts_correction("Nothing changed.")
 }
 
 test "replacements have the last word" {
