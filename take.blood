@@ -14,6 +14,8 @@ pub extern service Apple {
 
 pub extern service Local {
     fn open(path: std.ffi.CStr) -> i32 = "clot_local_open"
+    /// Whether a model that can leave out ums and stutters by itself should.
+    fn clean(on: bool) = "clot_local_clean"
     fn start(pcm: [f32], vocab: [u8]) = "clot_local_start"
     fn result(ms: f64, mut out: [u8]) -> i64 = "clot_local_result"
     fn head(mut out: [u8]) -> i64 = "clot_local_head"
@@ -25,7 +27,10 @@ pub extern service Net {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Model { Apple, Parakeet, Remote }
+pub enum Model { Apple, Parakeet, Cohere, Remote }
+
+/// Parakeet and Cohere run in the same engine, one at a time.
+pub fn Model.local(m: Model) -> bool { m == .Parakeet || m == .Cohere }
 
 pub struct Remote { url: str, model: str }
 
@@ -87,6 +92,7 @@ priv fn Take.work(mut t: Take) needs { Apple, Local, Net } {
     match t.model {
         .Apple => {}
         .Parakeet => t.give()
+        .Cohere => t.give()
         .Remote => t.early = ask(t.remote, t.vocab, t.pcm)
     }
     if t.model != .Remote {
@@ -105,7 +111,7 @@ priv fn Take.give(mut t: Take) needs { Local } {
 
 /// Keeps the sentences that are finished and drops their sound, so release only has the last few seconds to do.
 priv fn Take.advance(mut t: Take) needs { Apple, Local } {
-    if t.ending || t.model != .Parakeet || t.pcm.len() < AHEAD { return }
+    if t.ending || !t.model.local() || t.pcm.len() < AHEAD { return }
     if t.looking {
         let buf: Vec<u8> = Vec.filled(REPLY, 0u8)
         let n = Local.head(mut buf)
@@ -135,6 +141,7 @@ priv fn Take.collect(mut t: Take, ms: f64) -> Option<str> needs { Apple, Local }
     match t.model {
         .Apple => from_apple(ms)
         .Parakeet => from_local(ms)
+        .Cohere => from_local(ms)
         .Remote => std.mem.take(mut t.early)
     }
 }
@@ -202,6 +209,7 @@ pub fn Take.draft(t: Take) -> Option<str> needs { Apple, Local } {
     match t.model {
         .Apple => from_apple(0.0)
         .Parakeet => from_local(0.0)
+        .Cohere => from_local(0.0)
         .Remote => .None
     }
 }
@@ -216,8 +224,8 @@ pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
     }
     if t.ear.heard {
         if t.ear.fresh || (t.model == .Remote && t.early is .None) { t.work() }
-        let words = t.collect(if t.model == .Parakeet { PATIENCE } else { 1500.0 })
-        if words is .None && t.model == .Parakeet {
+        let words = t.collect(if t.model.local() { PATIENCE } else { 1500.0 })
+        if words is .None && t.model.local() {
             // Whichever is done first, for up to 8 seconds.
             for _ in 0..400 {
                 words = from_apple(10.0)
@@ -228,7 +236,7 @@ pub fn Take.release(mut t: Take) -> Option<str> needs { Apple, Local, Net } {
             }
         }
         // The sound is still here, so a model that fails or stalls costs time, not words. Parakeet is the quickest.
-        if words is .None && t.model != .Parakeet {
+        if words is .None && !t.model.local() {
             Local.start(t.pcm, t.vocab)
             words = from_local(8000.0)
             if words is .Some(_) { t.model = .Parakeet }

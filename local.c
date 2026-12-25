@@ -16,6 +16,7 @@ static size_t pcm_n;
 static char *vocab;        // one term per line
 static uint64_t wanted, finished;
 static bool busy;
+static _Atomic bool clean;
 static char *text;         // the answer to `finished`; NULL when the model failed
 static size_t head_n, head_cut;  // bytes of `text` that are finished sentences, and the samples they took; 0 for none
 
@@ -80,6 +81,11 @@ static char *run(const float *sound, size_t n, char *words, size_t *bytes, size_
     transcribe_run_params_init(&p);
     p.vocabulary = count ? terms : NULL;
     p.n_vocabulary = count;
+    if (transcribe_model_supports(transcribe_get_model(session), TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE)) {  // Cohere
+        p.transcript_style = clean ? TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN : TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
+        p.timestamps = TRANSCRIBE_TIMESTAMPS_WORD;  // for find_head
+        p.language = "en";
+    }
     if (transcribe_run(session, sound, (int)n, &p) != TRANSCRIBE_OK) return NULL;
     const char *t = transcribe_full_text(session);
     if (t) find_head(t, sound, n, bytes, cut);
@@ -88,7 +94,7 @@ static char *run(const float *sound, size_t n, char *words, size_t *bytes, size_
 
 static void *work(void *u) {
     (void)u;
-    pthread_setname_np("clot.parakeet");
+    pthread_setname_np("clot.local");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);  // someone is waiting for these words
     pthread_mutex_lock(&lock);
     for (;;) {
@@ -137,6 +143,8 @@ int32_t clot_local_open(const char *path) {
     if (!hooked) hooked = atexit(shut) == 0;
     return st;
 }
+
+void clot_local_clean(bool on) { clean = on; }
 
 /// Starts on this clip. One that is still waiting its turn is dropped; one being worked out finishes first.
 void clot_local_start(const float *sound, size_t n, const uint8_t *terms, size_t terms_n) {
