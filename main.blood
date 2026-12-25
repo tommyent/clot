@@ -27,9 +27,9 @@ extern service Mac {
     fn fetch_state() -> i32 = "clot_fetch_state"
     fn home(mut out: [u8]) -> i64 = "clot_home"
     fn show_open() = "clot_show_open"
-    fn show(drop: bool, sound: bool) = "clot_show"
+    fn show(drop: bool, sound: i32) = "clot_show"
     fn level(rms: f64) = "clot_level"
-    fn hide(sound: bool) = "clot_hide"
+    fn hide(sound: i32) = "clot_hide"
 }
 
 const EV_DOWN: i32 = 1
@@ -47,7 +47,7 @@ struct Settings {
     cleanup: str = "light"
     key: str = "right_command"
     drop: str = "on"
-    sounds: str = "on"
+    sounds: str = "deep_drop"
     remote_url: str = "https://api.openai.com/v1/audio/transcriptions"
     remote_model: str = "gpt-4o-mini-transcribe"
 }
@@ -92,6 +92,10 @@ fn Settings.json(s: Settings) -> str {
 
 fn model_of(name: str) -> Model {
     if name == "parakeet" { .Parakeet } else if name == "remote" { .Remote } else { .Apple }
+}
+
+fn sound_of(name: str) -> i32 {
+    if name == "off" { 0 } else if name == "pin_drip" { 2 } else { 1 }
 }
 
 fn key_code(name: str) -> i32 {
@@ -179,7 +183,10 @@ fn draw_menu(s: Settings, last: str, have_parakeet: bool) needs { Mac } {
     line(24, "Fn", key_code(s.key) == 63)
     line(0, "While you talk", false)
     line(26, "Show the drop", s.drop != "off")
-    line(27, "Play sounds", s.sounds != "off")
+    line(0, "Sound", false)
+    line(27, "Off", sound_of(s.sounds) == 0)
+    line(28, "Deep Drop", sound_of(s.sounds) == 1)
+    line(29, "Pin Drip", sound_of(s.sounds) == 2)
     line(-1, "", false)
     line(31, "Vocabulary…", false)
     line(32, "Replacements…", false)
@@ -258,7 +265,9 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             if pick == 23 { s.key = "right_control" }
             if pick == 24 { s.key = "fn" }
             if pick == 26 { s.drop = if s.drop == "off" { "on" } else { "off" } }
-            if pick == 27 { s.sounds = if s.sounds == "off" { "on" } else { "off" } }
+            if pick == 27 { s.sounds = "off" }
+            if pick == 28 { s.sounds = "deep_drop" }
+            if pick == 29 { s.sounds = "pin_drip" }
             if pick == 31 { Mac.open_path(terms_path) }
             if pick == 32 { Mac.open_path(rules_path) }
             if pick == 33 { Mac.open_path(settings_path) }
@@ -290,7 +299,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             let t = Take.start(model, terms, Remote { url: s.remote_url.clone(), model: s.remote_model.clone() })
             Mac.paste_prepare()
             // The microphone is on by now, so nothing said is lost while this appears.
-            Mac.show(s.drop != "off", s.sounds != "off")
+            Mac.show(s.drop != "off", sound_of(s.sounds))
             let r = clot.audio.Resampler.new(rate)
             let first_sound: u64 = 0
             let end = EV_CANCEL
@@ -340,7 +349,7 @@ fn app() needs { Mac, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.sys.Stdi
                 Mac.icon(0)
             }
             Mac.mic_stop()
-            Mac.hide(s.sounds != "off" && end == EV_UP)
+            Mac.hide(if end == EV_UP { sound_of(s.sounds) } else { 0 })
             draw_menu(s, last, have)
         }
     }
@@ -421,7 +430,7 @@ pub fn main() -> u8 {
 test "settings survive a round trip, and bad ones fall back" {
     let s = Settings { model: "parakeet", key: "fn", remote_url: "http://localhost:1/\"x\"" }
     let back = Settings.parse(s.json())
-    assert back.drop == "on" && Settings.parse("{\"sounds\": \"off\"}").sounds == "off"
+    assert back.drop == "on" && sound_of(Settings.parse("{\"sounds\": \"off\"}").sounds) == 0 && sound_of(back.sounds) == 1
     assert back.model == "parakeet" && back.key == "fn" && back.remote_url == s.remote_url && back.cleanup == "light"
     assert Settings.parse("not json").model == "apple"
     assert Settings.parse("{\"model\": 3, \"key\": \"fn\"}").key == "fn"

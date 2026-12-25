@@ -10,7 +10,7 @@ enum { W = 96, H = 112, WAVE = 40 };
 static NSPanel *panel;
 static CALayer *liquid;    // slides up and down inside the drop
 static CAShapeLayer *surface;
-static SystemSoundID sounds[2];
+static SystemSoundID sounds[2][2];  // deep drop, pin drip: key down, words pasted
 static double shown;       // the level on screen, 0 to 1
 
 static CGColorRef rgb(double r, double g, double b, double a) { return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a].CGColor; }
@@ -76,18 +76,18 @@ CALayer *clot_drop_layer(void) {
 void clot_drop_fill(double level) { liquid.position = CGPointMake(W / 2.0, -H / 2.0 + 28 + level * 62); }
 
 /// On a queue of its own: the first sound after a restart can wait for macOS's audio service to wake.
-static void play(int i) {
+static void play(int sound, int end) {
     static dispatch_queue_t q;
     if (!q) q = dispatch_queue_create("clot.sound", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0));
-    SystemSoundID id = sounds[i];
+    SystemSoundID id = sound == 1 || sound == 2 ? sounds[sound - 1][end] : 0;
     if (id) dispatch_async(q, ^{ AudioServicesPlaySystemSound(id); });
 }
 
 void clot_show_open(void) {
-    NSString *names[] = {@"start", @"stop"};
-    for (int i = 0; i < 2; i++) {
+    NSString *names[] = {@"deep-drop-start", @"deep-drop-stop", @"pin-drip-start", @"pin-drip-stop"};
+    for (int i = 0; i < 4; i++) {
         NSURL *u = [NSBundle.mainBundle URLForResource:names[i] withExtension:@"wav"];
-        if (u) AudioServicesCreateSystemSoundID((__bridge CFURLRef)u, &sounds[i]);
+        if (u) AudioServicesCreateSystemSoundID((__bridge CFURLRef)u, &sounds[i / 2][i % 2]);
     }
     panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H) styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                          backing:NSBackingStoreBuffered defer:NO];
@@ -102,8 +102,9 @@ void clot_show_open(void) {
     [panel.contentView.layer addSublayer:clot_drop_layer()];
 }
 
-void clot_show(bool drop_on, bool sound_on) {
-    if (sound_on) play(0);
+/// `sound`: 0 none, 1 deep drop, 2 pin drip.
+void clot_show(bool drop_on, int32_t sound) {
+    play(sound, 0);
     if (!drop_on) return;
     NSPoint at = NSEvent.mouseLocation;
     NSScreen *screen = NSScreen.mainScreen;
@@ -133,8 +134,8 @@ void clot_level(double rms) {
     [CATransaction commit];
 }
 
-void clot_hide(bool sound_on) {
-    if (sound_on) play(1);
+void clot_hide(int32_t sound) {
+    play(sound, 1);
     [panel orderOut:nil];
     [surface removeAnimationForKey:@"roll"];
 }
