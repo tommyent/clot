@@ -604,13 +604,14 @@ fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, Appl
     line(0, "Hold to talk", false)
     line(21, key_title(54), key_code(s.key) == 54)
     line(22, key_title(61), key_code(s.key) == 61)
-    line(23, key_title(62), key_code(s.key) == 62)
+    // Mac laptops have no Right Control, so it only shows where it was picked before.
+    if key_code(s.key) == 62 { line(23, key_title(62), true) }
     line(24, key_title(63), key_code(s.key) == 63)
     Mac.menu_sub("With Full cleanup: ${key_title(full_code(s))}")
     line(14, "Off", full_code(s) == -1)
     full_line(15, 54, s)
     full_line(16, 61, s)
-    full_line(17, 62, s)
+    if full_code(s) == 62 { full_line(17, 62, s) }
     full_line(18, 63, s)
     Mac.menu_sub("")
     line(0, "While you talk", false)

@@ -42,12 +42,12 @@ Apple Speech listens alongside local models so it can step in if a local model s
 
 - **Off, word for word** — Applies your replacements and strips line breaks and control characters so pasted text won't accidentally run commands in a terminal.
 - **Light: no ums, no stutters** *(default)* — Drops filler words (`um`, `uh`, etc.) and common stutters, and normalizes split compounds, mixed casing, and phonetic sound-alikes against `vocabulary.txt` for every model (including Cohere Nano). With Cohere Nano, also enables the model's built-in clean transcript style.
-- **Full: also rewrites, just after the words land** — Runs Light cleanup and pastes immediately, then rewrites in place using Apple's on-device language model (`FoundationModels`, requires Apple Intelligence, aware of `vocabulary.txt`) to clean up self-corrections, fillers, and run-on sentences while keeping your wording. Finished sentences are rewritten while you are still talking.
+- **Full: also rewrites, just after the words land** — Runs Light cleanup and pastes immediately, then rewrites in place using Apple's on-device language model (`FoundationModels`, requires Apple Intelligence, aware of `vocabulary.txt`) to clean up self-corrections, repeated phrases, fillers, and run-on sentences while keeping your wording. Finished sentences are rewritten while you are still talking.
 - **`Control-Option-R`** — Rewrites the last dictation in place on demand; press it again to put the original back (works while nothing has been typed, clicked, or switched since the paste).
 
 ## Menu options
 
-- **Hold to talk:** Right Command *(default)*, Right Option, Right Control, or Fn.
+- **Hold to talk:** Right Command *(default)*, Right Option, or Fn.
 - **With Full cleanup:** A second key to hold that always uses **Full** cleanup, while the first one keeps the level picked under **Cleanup**. Off by default.
 - **While you talk:** Optional floating glass drop that fills with your voice (respects Reduce Motion), plus start/end sounds (**Off**, **Deep Drop**, or **Pin Drip**).
 - **Your dictations:** Optional **Keep on this Mac for 30 days** (off by default). Saves `.wav` and `.json` pairs locally, skips password and secure-input fields, excludes the folder from Time Machine, and deletes files older than 30 days.
