@@ -2,7 +2,7 @@
 /// `mac.m`, `show.m` and `local.c` are compiled in. `build.sh` puts Apple's speech bridge and transcribe.cpp in `vendor/lib`.
 Package {
     name: "clot"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "clot.main"
     toolchain: "0.0.22"
     ffi: Ffi {
