@@ -9,7 +9,7 @@ extern service Mac {
     fn icon(state: i32) = "clot_icon"
     fn menu_clear() = "clot_menu_clear"
     fn menu_add(tag: i32, title: [u8], on: bool) = "clot_menu_add"
-    fn set_key(key: i32) = "clot_set_key"
+    fn set_keys(key: i32, full: i32) = "clot_set_keys"
     fn since_up() -> f64 = "clot_ms_since_up"
     fn mic_start() -> f64 = "clot_mic_start"
     fn mic_read(mut out: [f32]) -> u64 = "clot_mic_read"
@@ -24,6 +24,8 @@ extern service Mac {
     fn beep() = "clot_beep"
     fn open_path(path: [u8]) = "clot_open_path"
     fn settings(tag: i32) = "clot_settings"
+    fn macos() -> i32 = "clot_macos"
+    fn tell(title: [u8], text: [u8]) = "clot_tell"
     fn ask_key(url: [u8]) = "clot_ask_key"
     fn fetch(url: [u8], path: [u8], sha: [u8]) = "clot_fetch"
     fn fetch_state() -> i32 = "clot_fetch_state"
@@ -56,6 +58,13 @@ const EV_FETCHED: i32 = 5
 const EV_REWRITE: i32 = 6
 /// Full cleanup: the same, by itself, right after a dictation has landed.
 const EV_AUTO: i32 = 7
+/// The key that always uses Full cleanup went down.
+const EV_DOWN_FULL: i32 = 8
+
+fn is_down(e: i32) -> bool { e == EV_DOWN || e == EV_DOWN_FULL }
+
+/// The oldest macOS someone dictates with Clot on. Below it, Clot says so once.
+const TESTED_MACOS: i32 = 27
 
 /// The models that run in Clot itself: file, where it comes from, checksum.
 const PARAKEET: str = "parakeet-tdt_ctc-110m-Q8_0.gguf"
@@ -70,12 +79,16 @@ struct Settings {
     model: str = "apple"
     cleanup: str = "light"
     key: str = "right_command"
+    /// A second key that always uses Full cleanup, or "off".
+    full_key: str = "off"
     drop: str = "on"
     sounds: str = "deep_drop"
     /// Keep the sound and text of each dictation in this Mac's Clot folder for 30 days.
     keep: str = "off"
     remote_url: str = "https://api.openai.com/v1/audio/transcriptions"
     remote_model: str = "gpt-transcribe"
+    /// The macOS that Clot last said it isn't tested on.
+    warned_macos: str = ""
 }
 
 fn pick(c: std.json.Cursor, name: str, other: str) -> str {
@@ -89,11 +102,13 @@ fn Settings.parse(json: str) -> Settings {
     s.model = pick(c, "model", s.model)
     s.cleanup = pick(c, "cleanup", s.cleanup)
     s.key = pick(c, "key", s.key)
+    s.full_key = pick(c, "full_key", s.full_key)
     s.drop = pick(c, "drop", s.drop)
     s.sounds = pick(c, "sounds", s.sounds)
     s.keep = pick(c, "keep", s.keep)
     s.remote_url = pick(c, "remote_url", s.remote_url)
     s.remote_model = pick(c, "remote_model", s.remote_model)
+    s.warned_macos = pick(c, "warned_macos", s.warned_macos)
     s
 }
 
@@ -105,6 +120,8 @@ fn Settings.json(s: Settings) -> str {
     b.push_str(std.json.encode(s.cleanup))
     b.push_str(",\n  \"key\": ")
     b.push_str(std.json.encode(s.key))
+    b.push_str(",\n  \"full_key\": ")
+    b.push_str(std.json.encode(s.full_key))
     b.push_str(",\n  \"drop\": ")
     b.push_str(std.json.encode(s.drop))
     b.push_str(",\n  \"sounds\": ")
@@ -115,6 +132,8 @@ fn Settings.json(s: Settings) -> str {
     b.push_str(std.json.encode(s.remote_url))
     b.push_str(",\n  \"remote_model\": ")
     b.push_str(std.json.encode(s.remote_model))
+    b.push_str(",\n  \"warned_macos\": ")
+    b.push_str(std.json.encode(s.warned_macos))
     b.push_str("\n}\n")
     b.to_str() ?? ""
 }
@@ -147,6 +166,22 @@ fn sound_of(name: str) -> i32 {
 
 fn key_code(name: str) -> i32 {
     if name == "right_option" { 61 } else if name == "right_control" { 62 } else if name == "fn" { 63 } else { 54 }
+}
+
+/// The key that always uses Full cleanup, -1 for none. It can't be the talk key too.
+fn full_code(s: Settings) -> i32 {
+    let code = key_code(s.full_key)
+    if code == key_code(s.key) || (code == 54 && s.full_key != "right_command") { -1 } else { code }
+}
+
+/// What stands behind a model's name in the menu, from `Apple.state`.
+fn apple_note(state: i32) -> str {
+    if state == 1 { ", on this Mac" } else if state == 2 { " (downloading…)" } else if state < 0 { " (download failed, try again)" } else { " (download)" }
+}
+
+/// Why nothing came out of `model`.
+fn no_answer(model: Model, state: i32) -> str {
+    if model != .Apple || state == 1 { "The model gave no answer" } else if state == 2 { "Apple's speech model is still downloading" } else { "Apple's speech model isn't on this Mac. Parakeet works without it" }
 }
 
 /// What the finished words go through on their way out.
@@ -372,7 +407,7 @@ priv fn wait_editor(mut deferred: Vec<i32>, mut buf: Vec<u8>) -> i64 needs { Mac
         if n != -1 { return n }
         let e = Mac.next(5.0)
         if e != 0 && e != EV_REWRITE { deferred.push(e) }
-        if e == EV_DOWN || !Mac.undisturbed() { break }
+        if is_down(e) || !Mac.undisturbed() { break }
     }
     Editor.drop()
     -3
@@ -479,7 +514,7 @@ fn rewritten(old: str, before: Option<str>, names: Vec<str>, mut deferred: Vec<i
         }
         let e = Mac.next(5.0)
         if e != 0 && e != EV_REWRITE { deferred.push(e) }
-        if e == EV_DOWN || !Mac.undisturbed() { break }
+        if is_down(e) || !Mac.undisturbed() { break }
     }
     Editor.drop()
     .None
@@ -536,14 +571,19 @@ fn local_line(tag: i32, name: str, title: str, size: str, s: Settings, home: str
     line(tag, "$title$note", s.model == name)
 }
 
-fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, std.sys.Fs } {
+/// The talk key is left out: one key can't do both.
+fn full_line(tag: i32, title: str, code: i32, s: Settings) needs { Mac } {
+    if code != key_code(s.key) { line(tag, title, full_code(s) == code) }
+}
+
+fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, Apple, std.sys.Fs } {
     Mac.menu_clear()
     let access = Mac.access()
     if access == 1 { line(90, "Allow Accessibility access…", false) }
     if access == 2 { line(91, "Allow microphone access…", false) }
     if !last.is_empty() { line(0, last, false) }
     line(0, "Model", false)
-    line(1, "Apple, on this Mac", s.model == "apple")
+    line(1, "Apple${apple_note(Apple.state())}", s.model == "apple")
     local_line(2, "parakeet", "Parakeet", "135 MB", s, home, fetching)
     local_line(4, "cohere", "Cohere Nano", "528 MB", s, home, fetching)
     line(3, "Remote: ${s.remote_model}", s.model == "remote")
@@ -556,6 +596,12 @@ fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, std.
     line(22, "Right Option", key_code(s.key) == 61)
     line(23, "Right Control", key_code(s.key) == 62)
     line(24, "Fn", key_code(s.key) == 63)
+    line(0, "Hold to talk with Full cleanup", false)
+    line(14, "Off", full_code(s) == -1)
+    full_line(15, "Right Command", 54, s)
+    full_line(16, "Right Option", 61, s)
+    full_line(17, "Right Control", 62, s)
+    full_line(18, "Fn", 63, s)
     line(0, "While you talk", false)
     line(26, "Show the drop", s.drop != "off")
     line(0, "Control-Option-R rewrites the last one, again puts it back", false)
@@ -591,13 +637,13 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let open = load(home, local_of(s.model))
     let fetching = ""
     let _ = Mac.is_word("warm")
-    if Apple.ready() == 0 { Apple.install() }
+    if !Apple.ready() { Apple.install() }
     warm_apple()
     if Editor.ready() == 1 {
         Editor.vocab(std.text.join(clot.text.parse_terms(read_or(terms_path, "")), "\n"))
         Editor.warm()
     }
-    Mac.set_key(key_code(s.key))
+    Mac.set_keys(key_code(s.key), full_code(s))
     let last = ""
     let last_words = ""
     let last_before: Option<str> = .None
@@ -612,12 +658,21 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let access = Mac.access()
     Mac.icon(if access == 0 { 0 } else { 2 })
     Mac.show_open()
+    let apple = Apple.state()
     draw_menu(s, last, home, fetching)
+    let macos = Mac.macos()
+    if macos < TESTED_MACOS && s.warned_macos != "$macos" {
+        Mac.tell("Clot isn't tested on macOS $macos", "You can keep using it, but some things may not work as they should. Clot is tested on macOS $TESTED_MACOS and later.")
+        s.warned_macos = "$macos"
+        save(settings_path, s.json())
+        // A key pressed meanwhile was not meant to start a dictation now.
+        while Mac.next(0.0) != 0 {}
+    }
 
     let raw: Vec<f32> = Vec.filled(96_000, 0.0f32)
     let deferred: Vec<i32> = []
     loop {
-        let ev = if deferred.is_empty() { Mac.next(if access != 0 { 1000.0 } else { -1.0 }) } else {
+        let ev = if deferred.is_empty() { Mac.next(if access != 0 || apple == 2 { 1000.0 } else { -1.0 }) } else {
             let head = deferred[0]
             deferred = deferred.slice(1, deferred.len())
             head
@@ -626,6 +681,15 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
         if now_access != access {
             access = now_access
             Mac.icon(if access == 0 { 0 } else { 2 })
+            draw_menu(s, last, home, fetching)
+        }
+        if Apple.state() != apple {
+            apple = Apple.state()
+            if apple == 1 {
+                warm_apple()
+                last = ""
+            }
+            Mac.icon(if access != 0 || (apple == -1 && s.model == "apple" && open.is_empty()) { 2 } else { 0 })
             draw_menu(s, last, home, fetching)
         }
         if ev == EV_FETCHED {
@@ -643,7 +707,10 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if pick == 99 { return }
             // The file may have been edited by hand since.
             s = Settings.parse(read_or(settings_path, "{}"))
-            if pick == 1 { s.model = "apple" }
+            if pick == 1 {
+                s.model = "apple"
+                if !Apple.ready() { Apple.install() }
+            }
             if pick == 2 || pick == 4 {
                 let name = if pick == 4 { "cohere" } else { "parakeet" }
                 if open != name { open = load(home, name) }
@@ -658,10 +725,17 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if pick == 11 { s.cleanup = "off" }
             if pick == 12 { s.cleanup = "light" }
             if pick == 13 { s.cleanup = "full" }
+            if pick == 14 { s.full_key = "off" }
+            if pick == 15 { s.full_key = "right_command" }
+            if pick == 16 { s.full_key = "right_option" }
+            if pick == 17 { s.full_key = "right_control" }
+            if pick == 18 { s.full_key = "fn" }
             if pick == 21 { s.key = "right_command" }
             if pick == 22 { s.key = "right_option" }
             if pick == 23 { s.key = "right_control" }
             if pick == 24 { s.key = "fn" }
+            // Now the talk key: it no longer does Full by itself.
+            if full_code(s) == -1 { s.full_key = "off" }
             if pick == 25 { s.keep = if s.keep == "on" { "off" } else { "on" } }
             if pick == 26 { s.drop = if s.drop == "off" { "on" } else { "off" } }
             if pick == 27 { s.sounds = "off" }
@@ -675,7 +749,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if pick == 90 || pick == 91 { Mac.settings(pick) }
             if pick < 30 {
                 save(settings_path, s.json())
-                Mac.set_key(key_code(s.key))
+                Mac.set_keys(key_code(s.key), full_code(s))
             }
             draw_menu(s, last, home, fetching)
         }
@@ -709,12 +783,12 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     while !abort && auto && std.perf.now_ns() - pasted_ns < 100_000_000 {
                         let e = Mac.next(5.0)
                         if e != 0 && e != EV_REWRITE { deferred.push(e) }
-                        if e == EV_DOWN || !Mac.undisturbed() { abort = true; break }
+                        if is_down(e) || !Mac.undisturbed() { abort = true; break }
                     }
                     if !abort {
                         let e = Mac.next(0.0)
                         if e != 0 && e != EV_REWRITE { deferred.push(e) }
-                        if e == EV_DOWN || !Mac.undisturbed() { abort = true }
+                        if is_down(e) || !Mac.undisturbed() { abort = true }
                     }
                     if !abort && Mac.swap(last_words, w) {
                         done = true
@@ -735,7 +809,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             if done || !auto { last = if !done { "Couldn't rewrite: nothing changed" } else if fresh { "Last: rewritten" } else { "Last: put back" } }
             draw_menu(s, last, home, fetching)
         }
-        if ev == EV_DOWN {
+        if is_down(ev) {
             let pressed = std.perf.now_ns()
             let rate = Mac.mic_start()
             if rate == 0.0 {
@@ -745,9 +819,10 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             Mac.icon(1)
             // Files are read on every press, so an edit counts from the next sentence.
             s = Settings.parse(read_or(settings_path, "{}"))
+            let cleanup = if ev == EV_DOWN_FULL { "full" } else { s.cleanup.clone() }
             let model = model_of(s.model)
             if model.local() && s.model != open { model = if open.is_empty() { .Apple } else { model_of(open) } }
-            Local.clean(s.cleanup != "off")
+            Local.clean(cleanup != "off")
             let vocab = clot.text.parse_terms(read_or(terms_path, ""))
             let terms = std.text.join(vocab, "\n")
             let names: Vec<str> = []
@@ -756,7 +831,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             for r in rules { names.push(r.to.clone()) }
             let before = text_before(last_words)
             let t = Take.start(model, terms.clone(), Remote { url: s.remote_url.clone(), model: s.remote_model.clone() })
-            let full = s.cleanup == "full" && Editor.ready() == 1
+            let full = cleanup == "full" && Editor.ready() == 1
             if Editor.ready() == 1 { Editor.vocab(terms) }
             if full { Editor.warm() }
             let ahead = Ahead {}
@@ -804,7 +879,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 let words = t.release()
                 heard = words.clone()
                 if words is .Some(w) {
-                    let text = polish(w, vocab, rules, s.cleanup)
+                    let text = polish(w, vocab, rules, cleanup)
                     if !text.is_empty() {
                         text = fit(text, before, names)
                         Mac.paste(text)
@@ -818,7 +893,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                             ahead.kick(t, vocab, rules)
                             pending = .Some(move ahead)
                             deferred.push(EV_AUTO)
-                        } else if s.cleanup == "full" {
+                        } else if cleanup == "full" {
                             deferred.push(EV_AUTO)
                         }
                         let took = Mac.since_up()
@@ -830,7 +905,8 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     Mac.icon(0)
                 } else {
                     if full { ahead.drop() }
-                    last = "The model gave no answer"
+                    let _ = Apple.ready()
+                    last = no_answer(model, Apple.state())
                     Mac.icon(2)
                 }
             } else {
@@ -958,6 +1034,19 @@ test "settings survive a round trip, and bad ones fall back" {
     assert Settings.parse("not json").model == "apple" && Settings.parse("not json").keep == "off"
     assert Settings.parse(Settings { keep: "on" }.json()).keep == "on"
     assert Settings.parse("{\"model\": 3, \"key\": \"fn\"}").key == "fn"
+}
+
+test "the Full cleanup key is off, or a key of its own" {
+    assert full_code(Settings {}) == -1 && full_code(Settings { full_key: "right_option" }) == 61
+    assert full_code(Settings { key: "right_option", full_key: "right_command" }) == 54
+    assert full_code(Settings { key: "fn", full_key: "fn" }) == -1 && full_code(Settings { key: "fn", full_key: "left" }) == -1
+    assert Settings.parse(Settings { full_key: "fn", warned_macos: "26" }.json()).full_key == "fn"
+    assert Settings.parse(Settings { warned_macos: "26" }.json()).warned_macos == "26"
+}
+
+test "no answer names Apple's model only when that is why" {
+    assert no_answer(.Apple, 1) == "The model gave no answer" && no_answer(.Remote, 0) == no_answer(.Apple, 1)
+    assert no_answer(.Apple, 2).contains("still downloading") && no_answer(.Apple, -1).contains("Parakeet")
 }
 
 test "a kept dictation is valid JSON, whatever was said" {

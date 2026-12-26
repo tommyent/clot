@@ -3,7 +3,8 @@
 namespace clot
 
 pub extern service Apple {
-    fn ready() -> i32 = "clot_apple_ready"
+    fn ready() -> bool = "clot_apple_ready"
+    fn state() -> i32 = "clot_apple_state"
     fn install() = "clot_apple_install"
     fn drop() = "clot_apple_drop"
     fn begin(vocab: [u8]) = "clot_apple_begin"

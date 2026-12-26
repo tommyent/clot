@@ -31,7 +31,7 @@ On first launch, grant **Microphone** and **Accessibility** access (Clot's menu 
 
 Pick a model from the menu bar item:
 
-- **Apple, on this Mac** — Apple's on-device dictation model (`Speech.framework`).
+- **Apple, on this Mac** — Apple's on-device dictation model (`Speech.framework`). Clot asks macOS to download it if it isn't there yet; if that fails, pick it again to retry, or use Parakeet.
 - **Parakeet** — Local `parakeet-tdt_ctc-110m` (`Q8_0`, 135 MB download, SHA-256 verified), running on Metal through `transcribe.cpp`.
 - **Cohere Nano** — Local `cohere-transcribe-2.0-nano` (`Q8_0`, 528 MB download, SHA-256 verified), running on Metal through `transcribe.cpp`.
 - **Remote** — Any OpenAI-compatible `/v1/audio/transcriptions` endpoint (defaults to OpenAI `gpt-transcribe`). Uses HTTPS only (HTTP allowed for `localhost`), refuses redirects, and stores the API key in Keychain per server origin via **Remote API Key…**. When **Remote** is selected, your `vocabulary.txt` terms are sent in the request's `prompt` field alongside the audio.
@@ -48,6 +48,7 @@ Apple Speech listens alongside local models so it can step in if a local model s
 ## Menu options
 
 - **Hold to talk:** Right Command *(default)*, Right Option, Right Control, or Fn.
+- **Hold to talk with Full cleanup:** A second key that always uses **Full** cleanup, while the first one keeps the level picked under **Cleanup**. Off by default.
 - **While you talk:** Optional floating glass drop that fills with your voice (respects Reduce Motion), plus start/end sounds (**Off**, **Deep Drop**, or **Pin Drip**).
 - **Your dictations:** Optional **Keep on this Mac for 30 days** (off by default). Saves `.wav` and `.json` pairs locally, skips password and secure-input fields, excludes the folder from Time Machine, and deletes files older than 30 days.
 
@@ -60,7 +61,7 @@ Stored in `~/Library/Application Support/Clot/` and reloaded on every key press:
   - **Post-transcription matching** in **Light** and **Full** cleanup across every model, fixing split compounds, mixed casing, and phonetic sound-alikes. Because **Cohere Nano** does not support runtime vocabulary prompting in the speech model itself, this pass is how `vocabulary.txt` applies to Cohere Nano.
   - **Vocabulary-aware rewrites** in **Full** cleanup and `Control-Option-R`, so Apple Intelligence preserves your terms and spelling.
 - `replacements.txt` (**Replacements…**) — Whole-word, case-insensitive `from => to` replacements, longest match first (for example `dot com => .com`). Runs last in every cleanup mode (**Off**, **Light**, and **Full**), always taking precedence — useful for exact overrides when a model (including Cohere Nano) hears an unrelated word that phonetic matching won't catch.
-- `settings.json` (**Remote Settings…**) — Model, cleanup, talk key, drop, sound, retention, and remote endpoint/model.
+- `settings.json` (**Remote Settings…**) — Model, cleanup, talk key, Full cleanup key, drop, sound, retention, and remote endpoint/model.
 
 ## Performance
 

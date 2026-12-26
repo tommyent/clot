@@ -10,7 +10,7 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 
-enum { EV_NONE, EV_DOWN, EV_UP, EV_CANCEL, EV_MENU, EV_FETCHED, EV_REWRITE };
+enum { EV_NONE, EV_DOWN, EV_UP, EV_CANCEL, EV_MENU, EV_FETCHED, EV_REWRITE, EV_DOWN_FULL = 8 };
 enum { OURS = 0x636c6f74 };  // marks the keystrokes Clot sends itself
 
 static double now_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
@@ -41,6 +41,8 @@ static void post(int kind) {
 // MARK: push-to-talk key
 
 static _Atomic int ptt_key = kVK_RightCommand;
+static _Atomic int full_key = -1;  // the same with Full cleanup, -1 for none
+static int held_key;
 static _Atomic bool held;
 static _Atomic bool touched = true;  // typed or clicked since the last paste
 static CFMachPortRef tap;
@@ -72,9 +74,9 @@ static CGEventRef on_key(CGEventTapProxy p, CGEventType type, CGEventRef e, void
     if (type != kCGEventFlagsChanged) touched = true;
     if (type == kCGEventLeftMouseDown) return e;
     int key = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
-    if (type == kCGEventFlagsChanged && key == ptt_key) {
+    if (type == kCGEventFlagsChanged && (held ? key == held_key : key == ptt_key || key == full_key)) {
         bool down = CGEventGetFlags(e) & bit_for(key);
-        if (down && !held) { held = true; post(EV_DOWN); }
+        if (down && !held) { held = true; held_key = key; post(key == ptt_key ? EV_DOWN : EV_DOWN_FULL); }
         else if (!down && held) { held = false; up_at = now_ms(); post(EV_UP); }
     } else if (held && (type == kCGEventKeyDown || type == kCGEventFlagsChanged)) {
         held = false;  // the key is being used for a shortcut, not for talking
@@ -95,7 +97,7 @@ static void tap_thread(void) {
     CFRunLoopRun();
 }
 
-void clot_set_key(int32_t key) { ptt_key = key; }
+void clot_set_keys(int32_t key, int32_t full) { ptt_key = key; full_key = full; }
 double clot_ms_since_up(void) { return now_ms() - up_at; }
 
 // MARK: microphone. The audio thread only copies into a ring; Blood resamples.
@@ -453,6 +455,17 @@ void clot_open_path(const uint8_t *p, size_t n) {
     [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:str(p, n)]]
                      withApplicationAtURL:[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.TextEdit"]
                             configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+}
+
+int32_t clot_macos(void) { return (int32_t)NSProcessInfo.processInfo.operatingSystemVersion.majorVersion; }
+
+/// Says something once, in front of everything, and waits for OK.
+void clot_tell(const uint8_t *title, size_t title_n, const uint8_t *text, size_t text_n) {
+    NSAlert *a = [NSAlert new];
+    a.messageText = str(title, title_n);
+    a.informativeText = str(text, text_n);
+    [NSApp activate];
+    [a runModal];
 }
 
 /// Opens the pane of System Settings that grants what is missing.

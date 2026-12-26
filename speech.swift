@@ -4,6 +4,7 @@
 import AVFoundation
 import FoundationModels
 import Speech
+import Synchronization
 
 private let locale = Locale(identifier: "en-US")
 private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
@@ -96,23 +97,40 @@ private func buffer(_ n: Int, _ fill: (UnsafeMutablePointer<Int16>) -> Void) -> 
     return AnalyzerInput(buffer: b)
 }
 
-/// 1 when Apple's model is on this Mac, 0 when it still has to be downloaded.
-@_cdecl("clot_apple_ready") public func appleReady() -> Int32 {
+/// A third of a second of near-silence. Without it before and after, the model can miss the first or the last word.
+private func hush() -> AnalyzerInput {
+    buffer(5_333) { p in for i in 0..<5_333 { p[i] = Int16.random(in: -8...8) } }
+}
+
+/// Apple's model: 1 on this Mac, 0 not, 2 on its way, -1 when macOS couldn't download it.
+private let modelState = Atomic<Int32>(0)
+
+private func installed() async -> Bool {
+    await DictationTranscriber.installedLocales.contains { $0.identifier(.bcp47) == "en-US" }
+}
+
+@_cdecl("clot_apple_state") public func appleState() -> Int32 { modelState.load(ordering: .relaxed) }
+
+/// Looks again whether the model is on this Mac, and says so.
+@_cdecl("clot_apple_ready") public func appleReady() -> Bool {
     let done = DispatchSemaphore(value: 0)
     nonisolated(unsafe) var ok = false
     Task.detached {
-        ok = await DictationTranscriber.installedLocales.contains { $0.identifier(.bcp47) == "en-US" }
+        ok = await installed()
         done.signal()
     }
     done.wait()
-    return ok ? 1 : 0
+    if ok { modelState.store(1, ordering: .relaxed) } else { _ = modelState.compareExchange(expected: 1, desired: 0, ordering: .relaxed) }
+    return ok
 }
 
 /// Asks macOS to download the model, in the background.
 @_cdecl("clot_apple_install") public func appleInstall() {
+    guard modelState.exchange(2, ordering: .relaxed) != 2 else { return }
     Task.detached {
         let model = DictationTranscriber(locale: locale, preset: .shortDictation)
         try? await AssetInventory.assetInstallationRequest(supporting: [model])?.downloadAndInstall()
+        modelState.store(await installed() ? 1 : -1, ordering: .relaxed)
     }
 }
 
@@ -127,8 +145,7 @@ private func buffer(_ n: Int, _ fill: (UnsafeMutablePointer<Int16>) -> Void) -> 
     live?.drop()
     let words = String(decoding: UnsafeBufferPointer(start: vocab, count: n), as: UTF8.self).split(separator: "\n").map(String.init)
     live = Take(vocab: words)
-    // A third of a second of near-silence first: without it the model can miss the opening word.
-    live?.input.yield(buffer(5_333) { p in for i in 0..<5_333 { p[i] = Int16.random(in: -8...8) } })
+    live?.input.yield(hush())
 }
 
 @_cdecl("clot_apple_feed") public func appleFeed(_ pcm: UnsafePointer<Float>, _ n: Int) {
@@ -140,6 +157,7 @@ private func buffer(_ n: Int, _ fill: (UnsafeMutablePointer<Int16>) -> Void) -> 
     done?.drop()
     done = live
     live = nil
+    done?.input.yield(hush())
     done?.input.finish()
 }
 
