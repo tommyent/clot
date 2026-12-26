@@ -222,7 +222,7 @@ private func bareWord(_ s: Substring) -> String {
 /// A run the sentence ends on was meant ("let it go, let it go"), and shorter ones are left to the model.
 private func withoutFalseStarts(_ text: String) -> String {
     var w = text.split(whereSeparator: \.isWhitespace)
-    let bare = { (r: Range<Int>) in w[r].map(bareWord) }
+    let bare = { (r: Range<Int>) in w[r].map { let b = bareWord($0); return b.isEmpty ? String($0) : b } }
     var cut = false
     var i = 0
     while i < w.count {
