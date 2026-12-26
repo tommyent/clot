@@ -8,6 +8,7 @@ extern service Mac {
     fn access() -> i32 = "clot_access"
     fn icon(state: i32) = "clot_icon"
     fn menu_clear() = "clot_menu_clear"
+    fn menu_sub(title: [u8]) = "clot_menu_sub"
     fn menu_add(tag: i32, title: [u8], on: bool) = "clot_menu_add"
     fn set_keys(key: i32, full: i32) = "clot_set_keys"
     fn since_up() -> f64 = "clot_ms_since_up"
@@ -168,6 +169,10 @@ fn key_code(name: str) -> i32 {
     if name == "right_option" { 61 } else if name == "right_control" { 62 } else if name == "fn" { 63 } else { 54 }
 }
 
+fn key_title(code: i32) -> str {
+    if code == 54 { "Right Command" } else if code == 61 { "Right Option" } else if code == 62 { "Right Control" } else if code == 63 { "Fn" } else { "Off" }
+}
+
 /// The key that always uses Full cleanup, -1 for none. It can't be the talk key too.
 fn full_code(s: Settings) -> i32 {
     let code = key_code(s.full_key)
@@ -177,6 +182,11 @@ fn full_code(s: Settings) -> i32 {
 /// What stands behind a model's name in the menu, from `Apple.state`.
 fn apple_note(state: i32) -> str {
     if state == 1 { ", on this Mac" } else if state == 2 { " (downloading…)" } else if state < 0 { " (download failed, try again)" } else { " (download)" }
+}
+
+/// The icon between dictations: 2 while access, or any model on this Mac, is missing.
+fn resting(access: i32, apple: i32, model: str, open: str) -> i32 {
+    if access != 0 || (apple == -1 && model == "apple" && open.is_empty()) { 2 } else { 0 }
 }
 
 /// Why nothing came out of `model`.
@@ -572,8 +582,8 @@ fn local_line(tag: i32, name: str, title: str, size: str, s: Settings, home: str
 }
 
 /// The talk key is left out: one key can't do both.
-fn full_line(tag: i32, title: str, code: i32, s: Settings) needs { Mac } {
-    if code != key_code(s.key) { line(tag, title, full_code(s) == code) }
+fn full_line(tag: i32, code: i32, s: Settings) needs { Mac } {
+    if code != key_code(s.key) { line(tag, key_title(code), full_code(s) == code) }
 }
 
 fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, Apple, std.sys.Fs } {
@@ -592,16 +602,17 @@ fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, Appl
     line(12, "Light: no ums, no stutters", s.cleanup != "off" && s.cleanup != "full")
     line(13, "Full: also rewrites, just after the words land", s.cleanup == "full")
     line(0, "Hold to talk", false)
-    line(21, "Right Command", key_code(s.key) == 54)
-    line(22, "Right Option", key_code(s.key) == 61)
-    line(23, "Right Control", key_code(s.key) == 62)
-    line(24, "Fn", key_code(s.key) == 63)
-    line(0, "Hold to talk with Full cleanup", false)
+    line(21, key_title(54), key_code(s.key) == 54)
+    line(22, key_title(61), key_code(s.key) == 61)
+    line(23, key_title(62), key_code(s.key) == 62)
+    line(24, key_title(63), key_code(s.key) == 63)
+    Mac.menu_sub("With Full cleanup: ${key_title(full_code(s))}")
     line(14, "Off", full_code(s) == -1)
-    full_line(15, "Right Command", 54, s)
-    full_line(16, "Right Option", 61, s)
-    full_line(17, "Right Control", 62, s)
-    full_line(18, "Fn", 63, s)
+    full_line(15, 54, s)
+    full_line(16, 61, s)
+    full_line(17, 62, s)
+    full_line(18, 63, s)
+    Mac.menu_sub("")
     line(0, "While you talk", false)
     line(26, "Show the drop", s.drop != "off")
     line(0, "Control-Option-R rewrites the last one, again puts it back", false)
@@ -656,9 +667,9 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
     let kept: Option<Kept> = .None
     Mac.keep_open()
     let access = Mac.access()
-    Mac.icon(if access == 0 { 0 } else { 2 })
-    Mac.show_open()
     let apple = Apple.state()
+    Mac.icon(resting(access, apple, s.model, open))
+    Mac.show_open()
     draw_menu(s, last, home, fetching)
     let macos = Mac.macos()
     if macos < TESTED_MACOS && s.warned_macos != "$macos" {
@@ -680,7 +691,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
         let now_access = Mac.access()
         if now_access != access {
             access = now_access
-            Mac.icon(if access == 0 { 0 } else { 2 })
+            Mac.icon(resting(access, apple, s.model, open))
             draw_menu(s, last, home, fetching)
         }
         if Apple.state() != apple {
@@ -689,7 +700,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 warm_apple()
                 last = ""
             }
-            Mac.icon(if access != 0 || (apple == -1 && s.model == "apple" && open.is_empty()) { 2 } else { 0 })
+            Mac.icon(resting(access, apple, s.model, open))
             draw_menu(s, last, home, fetching)
         }
         if ev == EV_FETCHED {

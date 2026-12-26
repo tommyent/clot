@@ -48,7 +48,7 @@ Apple Speech listens alongside local models so it can step in if a local model s
 ## Menu options
 
 - **Hold to talk:** Right Command *(default)*, Right Option, Right Control, or Fn.
-- **Hold to talk with Full cleanup:** A second key that always uses **Full** cleanup, while the first one keeps the level picked under **Cleanup**. Off by default.
+- **With Full cleanup:** A second key to hold that always uses **Full** cleanup, while the first one keeps the level picked under **Cleanup**. Off by default.
 - **While you talk:** Optional floating glass drop that fills with your voice (respects Reduce Motion), plus start/end sounds (**Off**, **Deep Drop**, or **Pin Drip**).
 - **Your dictations:** Optional **Keep on this Mac for 30 days** (off by default). Saves `.wav` and `.json` pairs locally, skips password and secure-input fields, excludes the folder from Time Machine, and deletes files older than 30 days.
 

@@ -363,7 +363,7 @@ void clot_paste(const uint8_t *p, size_t n) {
 @interface ClotApp : NSObject <NSApplicationDelegate, NSURLSessionTaskDelegate>
 @end
 static NSStatusItem *item;
-static NSMenu *menu;
+static NSMenu *menu, *into;  // `into` is the submenu being filled, if any
 static ClotApp *app;
 
 @implementation ClotApp
@@ -439,7 +439,17 @@ void clot_icon(int32_t state) {
     item.button.image = im;
 }
 
-void clot_menu_clear(void) { [menu removeAllItems]; }
+void clot_menu_clear(void) { [menu removeAllItems]; into = nil; }
+
+/// What is added next goes into a submenu with this title. An empty title ends it.
+void clot_menu_sub(const uint8_t *p, size_t n) {
+    into = nil;
+    if (!n) return;
+    NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:str(p, n) action:nil keyEquivalent:@""];
+    m.submenu = [NSMenu new];
+    [menu addItem:m];
+    into = m.submenu;
+}
 
 /// tag 0: a heading. tag -1: a separator.
 void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
@@ -448,7 +458,7 @@ void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
     if (tag == 0) { [menu addItem:[NSMenuItem sectionHeaderWithTitle:t]]; return; }
     NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:t action:@selector(pick:) keyEquivalent:@""];
     m.target = app; m.tag = tag; m.state = on;
-    [menu addItem:m];
+    [into ?: menu addItem:m];
 }
 
 void clot_open_path(const uint8_t *p, size_t n) {
