@@ -720,7 +720,14 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             s = Settings.parse(read_or(settings_path, "{}"))
             if pick == 1 {
                 s.model = "apple"
-                if !Apple.ready() { Apple.install() }
+                if !Apple.ready() {
+                    Apple.install()
+                    apple = 2
+                } else if apple != 1 {
+                    apple = 1
+                    warm_apple()
+                    last = ""
+                }
             }
             if pick == 2 || pick == 4 {
                 let name = if pick == 4 { "cohere" } else { "parakeet" }
