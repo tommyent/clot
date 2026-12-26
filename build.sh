@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "${0:A:h}"
 PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.22}"  # a newer Blood refuses the older pin in package.blood otherwise
 
 TC=0.6.0
 TC_SHA=fd0449374270bf29e38669dbb503d9ab646b0ee6f04a6fff208f2e76c41bde2a
