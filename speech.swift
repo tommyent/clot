@@ -230,7 +230,15 @@ private func withoutFalseStarts(_ text: String) -> String {
             i + 2 * n < w.count && !w[i..<i + 2 * n].contains { ".?!".contains($0.last!) } && bare(i..<i + n) == bare(i + n..<i + 2 * n)
         }
         guard let n else { i += 1; continue }
-        w[i + n] = w[i]  // keeps the sentence's capital
+        // Keep opening punctuation and sentence capital from the dropped start, not its trailing punctuation.
+        let lead = w[i].prefix { !$0.isLetter && !$0.isNumber }
+        var kept = w[i + n]
+        if let first = w[i].dropFirst(lead.count).first, first.isUppercase,
+           let idx = kept.firstIndex(where: { $0.isLetter || $0.isNumber }), kept[idx].isLowercase {
+            kept = Substring("\(kept[..<idx])\(kept[idx].uppercased())\(kept[kept.index(after: idx)...])")
+        }
+        if !lead.isEmpty && !kept.hasPrefix(lead) { kept = Substring("\(lead)\(kept)") }
+        w[i + n] = kept
         w.removeSubrange(i..<i + n)
         cut = true
     }
