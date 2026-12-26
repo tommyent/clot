@@ -464,16 +464,16 @@ void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
         [l sizeToFit];
         CGFloat x = 22; // lines up with the choices under it
         if (@available(macOS 27, *)) x = 28;
-        l.frameOrigin = NSMakePoint(x, 4);
+        l.frameOrigin = NSMakePoint(x, (30 - l.frame.size.height) / 2);
         CGFloat wide = NSMaxX(l.frame) + 20;
-        NSBox *pill = [[NSBox alloc] initWithFrame:NSMakeRect(5, 2, wide - 10, 20)];
+        NSBox *pill = [[NSBox alloc] initWithFrame:NSMakeRect(5, 2, wide - 10, 26)];
         pill.boxType = NSBoxCustom;
         pill.borderWidth = 0;
-        pill.cornerRadius = 10;
-        pill.fillColor = [NSColor colorWithSRGBRed:0.59 green:0.024 blue:0.024 alpha:0.8];
+        pill.cornerRadius = 13;
+        pill.fillColor = [NSColor colorWithSRGBRed:0.59 green:0.024 blue:0.024 alpha:0.6];
         pill.autoresizingMask = NSViewWidthSizable;
         NSMenuItem *h = [NSMenuItem new];
-        h.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wide, 24)];
+        h.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wide, 30)];
         h.view.autoresizingMask = NSViewWidthSizable; // as wide as the menu
         [h.view addSubview:pill];
         [h.view addSubview:l];
