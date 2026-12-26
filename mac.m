@@ -457,16 +457,25 @@ void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
     NSString *t = str(p, n);
     if (tag == -2) { [menu addItem:[NSMenuItem sectionHeaderWithTitle:t]]; return; }
     if (tag == 0) {
-        // Its own view, because macOS fades the color of a heading it draws itself.
+        // White on a pill in the icon's deep red, because what is behind a see-through menu can hide red text.
         NSTextField *l = [NSTextField labelWithString:t];
         l.font = [NSFont systemFontOfSize:12 weight:NSFontWeightBold];
-        l.textColor = [NSColor colorWithSRGBRed:0.91 green:0.03 blue:0.03 alpha:1]; // the icon's red, readable on a light and a dark menu
+        l.textColor = NSColor.whiteColor;
         [l sizeToFit];
         CGFloat x = 22; // lines up with the choices under it
         if (@available(macOS 27, *)) x = 28;
         l.frameOrigin = NSMakePoint(x, 4);
+        CGFloat wide = NSMaxX(l.frame) + 20;
+        NSBox *pill = [[NSBox alloc] initWithFrame:NSMakeRect(5, 2, wide - 10, 20)];
+        pill.boxType = NSBoxCustom;
+        pill.borderWidth = 0;
+        pill.cornerRadius = 10;
+        pill.fillColor = [NSColor colorWithSRGBRed:0.59 green:0.024 blue:0.024 alpha:0.8];
+        pill.autoresizingMask = NSViewWidthSizable;
         NSMenuItem *h = [NSMenuItem new];
-        h.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, NSMaxX(l.frame) + 20, 24)];
+        h.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wide, 24)];
+        h.view.autoresizingMask = NSViewWidthSizable; // as wide as the menu
+        [h.view addSubview:pill];
         [h.view addSubview:l];
         [menu addItem:h];
         return;
