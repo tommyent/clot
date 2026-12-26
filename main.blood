@@ -186,7 +186,7 @@ fn apple_note(state: i32) -> str {
 
 /// The icon between dictations: 2 while access, or any model on this Mac, is missing.
 fn resting(access: i32, apple: i32, model: str, open: str) -> i32 {
-    if access != 0 || (apple == -1 && model == "apple" && open.is_empty()) { 2 } else { 0 }
+    if access != 0 || (apple <= 0 && model != "remote" && open.is_empty()) { 2 } else { 0 }
 }
 
 /// Why nothing came out of `model`.
@@ -711,6 +711,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 s.model = fetching.clone()
                 save(settings_path, s.json())
             }
+            Mac.icon(resting(access, apple, s.model, open))
             draw_menu(s, last, home, fetching)
         }
         if ev == EV_MENU {
@@ -769,6 +770,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                 save(settings_path, s.json())
                 Mac.set_keys(key_code(s.key), full_code(s))
             }
+            if pick < 5 { Mac.icon(resting(access, apple, s.model, open)) }
             draw_menu(s, last, home, fetching)
         }
         if ev == EV_REWRITE || ev == EV_AUTO {
@@ -920,7 +922,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
                     } else if full {
                         ahead.drop()
                     }
-                    Mac.icon(0)
+                    Mac.icon(resting(access, apple, s.model, open))
                 } else {
                     if full { ahead.drop() }
                     let _ = Apple.ready()
@@ -930,7 +932,7 @@ fn app() needs { Mac, Editor, Apple, Local, Net, std.sys.Fs, std.sys.Clock, std.
             } else {
                 Apple.drop()
                 if full { ahead.drop() }
-                Mac.icon(0)
+                Mac.icon(resting(access, apple, s.model, open))
             }
             Mac.mic_stop()
             Mac.hide(if end == EV_UP { sound_of(s.sounds) } else { 0 })
@@ -1065,6 +1067,13 @@ test "the Full cleanup key is off, or a key of its own" {
 test "no answer names Apple's model only when that is why" {
     assert no_answer(.Apple, 1) == "The model gave no answer" && no_answer(.Remote, 0) == no_answer(.Apple, 1)
     assert no_answer(.Apple, 2).contains("still downloading") && no_answer(.Apple, -1).contains("Parakeet")
+}
+
+test "the warning icon stays while access or every local model is missing" {
+    assert resting(1, 1, "apple", "parakeet") == 2
+    assert resting(0, -1, "apple", "") == 2 && resting(0, 0, "apple", "") == 2 && resting(0, -1, "parakeet", "") == 2
+    assert resting(0, 2, "apple", "") == 0 && resting(0, 1, "apple", "") == 0
+    assert resting(0, -1, "apple", "parakeet") == 0 && resting(0, -1, "remote", "") == 0
 }
 
 test "a kept dictation is valid JSON, whatever was said" {
