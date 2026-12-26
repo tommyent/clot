@@ -615,7 +615,7 @@ fn draw_menu(s: Settings, last: str, home: str, fetching: str) needs { Mac, Appl
     Mac.menu_sub("")
     line(0, "While you talk", false)
     line(26, "Show the drop", s.drop != "off")
-    line(0, "Control-Option-R rewrites the last one, again puts it back", false)
+    line(-2, "Control-Option-R rewrites the last one, again puts it back", false)
     line(0, "Sound", false)
     line(27, "Off", sound_of(s.sounds) == 0)
     line(28, "Deep Drop", sound_of(s.sounds) == 1)

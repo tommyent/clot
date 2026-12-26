@@ -451,11 +451,35 @@ void clot_menu_sub(const uint8_t *p, size_t n) {
     into = m.submenu;
 }
 
-/// tag 0: a heading. tag -1: a separator.
+/// The red of the icon: the deep one on a light menu, the bright one on a dark menu.
+static NSColor *blood(void) {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+        bool dark = [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+        return dark ? [NSColor colorWithSRGBRed:1.0 green:0.23 blue:0.17 alpha:1] : [NSColor colorWithSRGBRed:0.66 green:0.03 blue:0.03 alpha:1];
+    }];
+}
+
+/// Where a heading's text starts, to line up with the choices under it.
+#define HEAD_X 22
+
+/// tag 0: a heading. tag -1: a separator. tag -2: a hint, grey.
 void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
     if (tag == -1) { [menu addItem:NSMenuItem.separatorItem]; return; }
     NSString *t = str(p, n);
-    if (tag == 0) { [menu addItem:[NSMenuItem sectionHeaderWithTitle:t]]; return; }
+    if (tag == -2) { [menu addItem:[NSMenuItem sectionHeaderWithTitle:t]]; return; }
+    if (tag == 0) {
+        // Its own view, because macOS fades the color of a heading it draws itself.
+        NSTextField *l = [NSTextField labelWithString:t];
+        l.font = [NSFont systemFontOfSize:12 weight:NSFontWeightBold];
+        l.textColor = blood();
+        [l sizeToFit];
+        l.frameOrigin = NSMakePoint(HEAD_X, 4);
+        NSMenuItem *h = [NSMenuItem new];
+        h.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, NSMaxX(l.frame) + 20, 24)];
+        [h.view addSubview:l];
+        [menu addItem:h];
+        return;
+    }
     NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:t action:@selector(pick:) keyEquivalent:@""];
     m.target = app; m.tag = tag; m.state = on;
     [into ?: menu addItem:m];
