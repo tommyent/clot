@@ -218,6 +218,25 @@ private func bareWord(_ s: Substring) -> String {
     s.trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'’")).inverted).lowercased()
 }
 
+/// Drops the first of two identical runs of 3 to 8 words, a false start ("to have it to have it fix it").
+/// A run the sentence ends on was meant ("let it go, let it go"), and shorter ones are left to the model.
+private func withoutFalseStarts(_ text: String) -> String {
+    var w = text.split(whereSeparator: \.isWhitespace)
+    let bare = { (r: Range<Int>) in w[r].map(bareWord) }
+    var cut = false
+    var i = 0
+    while i < w.count {
+        let n = (3...8).last { n in
+            i + 2 * n < w.count && !w[i..<i + 2 * n].contains { ".?!".contains($0.last!) } && bare(i..<i + n) == bare(i + n..<i + 2 * n)
+        }
+        guard let n else { i += 1; continue }
+        w[i + n] = w[i]  // keeps the sentence's capital
+        w.removeSubrange(i..<i + n)
+        cut = true
+    }
+    return cut ? w.joined(separator: " ") : text
+}
+
 private func containsCue(_ low: String, _ cues: [String]) -> Bool {
     let padded = " " + low + " "
     for cue in cues {
@@ -436,7 +455,7 @@ private final class Rewrite: @unchecked Sendable {
     private var work: Task<Void, Never>?
 
     init(_ words: String) {
-        let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = withoutFalseStarts(words.trimmingCharacters(in: .whitespacesAndNewlines))
         let sents = splitSentences(trimmed)
         var groups: [String] = []
         var dirty: [Bool] = []
