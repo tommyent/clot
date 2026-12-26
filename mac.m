@@ -459,9 +459,6 @@ static NSColor *blood(void) {
     }];
 }
 
-/// Where a heading's text starts, to line up with the choices under it.
-#define HEAD_X 22
-
 /// tag 0: a heading. tag -1: a separator. tag -2: a hint, grey.
 void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
     if (tag == -1) { [menu addItem:NSMenuItem.separatorItem]; return; }
@@ -473,7 +470,9 @@ void clot_menu_add(int32_t tag, const uint8_t *p, size_t n, bool on) {
         l.font = [NSFont systemFontOfSize:12 weight:NSFontWeightBold];
         l.textColor = blood();
         [l sizeToFit];
-        l.frameOrigin = NSMakePoint(HEAD_X, 4);
+        CGFloat x = 22; // lines up with the choices under it
+        if (@available(macOS 27, *)) x = 28;
+        l.frameOrigin = NSMakePoint(x, 4);
         NSMenuItem *h = [NSMenuItem new];
         h.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, NSMaxX(l.frame) + 20, 24)];
         [h.view addSubview:l];
